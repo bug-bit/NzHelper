@@ -236,6 +236,7 @@ object BackupRepository {
             }
         }
 
+        TagSettings.flush()
         return addedSessions to addedRecycle
     }
 

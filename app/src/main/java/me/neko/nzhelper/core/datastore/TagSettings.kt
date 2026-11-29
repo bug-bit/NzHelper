@@ -3,7 +3,11 @@ package me.neko.nzhelper.core.datastore
 import android.content.Context
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import me.neko.nzhelper.NzApplication
@@ -29,6 +33,7 @@ object TagSettings {
     private const val KEY_DEFAULTS_SEEDED = "defaults_seeded_v1"
     private const val KEY_DEFAULTS_SEEDED_V3 = "defaults_seeded_v3"
     private const val KEY_ARCHIVED_TAGS = "archived_tags"
+    private const val KEY_LEGACY_CLEANUP_DONE = "legacy_tag_cleanup_done"
 
     private val gson: Gson get() = NzApplication.gson
 
@@ -361,57 +366,91 @@ object TagSettings {
     private fun dao(context: Context) = AppDatabase.get(context).taxonomyDao()
 
     private val cache = HashMap<String, String?>()
+    private val cacheLock = Any()
+
+    private fun cacheGet(key: String): String? = synchronized(cacheLock) { cache[key] }
+
+    private fun cachePut(key: String, value: String?) {
+        synchronized(cacheLock) { cache[key] = value }
+    }
+
+    /** 串行写队列：保证同一个 key 的整表快照按调用顺序落库。 */
+    private sealed interface WriteOp {
+        class Upsert(val key: String, val payload: String) : WriteOp
+        class Barrier(val done: CompletableDeferred<Unit>) : WriteOp
+    }
+
+    private val writeQueue = Channel<WriteOp>(Channel.UNLIMITED)
+    private val writeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val writerStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private fun ensureWriter(context: Context) {
+        if (!writerStarted.compareAndSet(false, true)) return
+        val appContext = context.applicationContext
+        writeScope.launch {
+            for (op in writeQueue) {
+                when (op) {
+                    is WriteOp.Upsert -> try {
+                        dao(appContext).upsert(TaxonomyEntity(op.key, op.payload))
+                    } catch (e: Exception) {
+                        e.printStackTrace()
+                    }
+
+                    is WriteOp.Barrier -> op.done.complete(Unit)
+                }
+            }
+        }
+    }
+
+    /** 等待此前排队的 taxonomy 写入全部落库。 */
+    suspend fun flush() {
+        if (!writerStarted.get()) return
+        val done = CompletableDeferred<Unit>()
+        writeQueue.send(WriteOp.Barrier(done))
+        done.await()
+    }
 
     fun preload(context: Context) {
         runBlocking(Dispatchers.IO) {
             val dao = dao(context)
             val keys = listOf(
                 KEY_CATEGORIES, KEY_GROUPS, KEY_TAGS, KEY_ARCHIVED_TAGS,
-                KEY_DEFAULTS_SEEDED, KEY_DEFAULTS_SEEDED_V3
+                KEY_DEFAULTS_SEEDED, KEY_DEFAULTS_SEEDED_V3, KEY_LEGACY_CLEANUP_DONE
             )
             for (key in keys) {
-                cache[key] = dao.get(key)
+                cachePut(key, dao.get(key))
             }
-            if (cache[KEY_DEFAULTS_SEEDED] != "true") {
+            if (cacheGet(KEY_DEFAULTS_SEEDED) != "true") {
                 val d = dao
                 if (d.get(KEY_CATEGORIES) == null) {
                     val j = gson.toJson(DEFAULT_CATEGORIES)
                     d.upsert(TaxonomyEntity(KEY_CATEGORIES, j))
-                    cache[KEY_CATEGORIES] = j
+                    cachePut(KEY_CATEGORIES, j)
                 }
                 if (d.get(KEY_GROUPS) == null) {
                     val j = gson.toJson(DEFAULT_GROUPS)
                     d.upsert(TaxonomyEntity(KEY_GROUPS, j))
-                    cache[KEY_GROUPS] = j
+                    cachePut(KEY_GROUPS, j)
                 }
                 if (d.get(KEY_TAGS) == null) {
                     val j = gson.toJson(DEFAULT_TAGS)
                     d.upsert(TaxonomyEntity(KEY_TAGS, j))
-                    cache[KEY_TAGS] = j
+                    cachePut(KEY_TAGS, j)
                 }
                 d.upsert(TaxonomyEntity(KEY_DEFAULTS_SEEDED, "true"))
-                cache[KEY_DEFAULTS_SEEDED] = "true"
+                cachePut(KEY_DEFAULTS_SEEDED, "true")
                 d.upsert(TaxonomyEntity(KEY_DEFAULTS_SEEDED_V3, "true"))
-                cache[KEY_DEFAULTS_SEEDED_V3] = "true"
+                cachePut(KEY_DEFAULTS_SEEDED_V3, "true")
             }
         }
     }
 
-    private fun readRaw(context: Context, key: String): String? {
-        return cache[key]
-    }
+    private fun readRaw(context: Context, key: String): String? = cacheGet(key)
 
     private fun writeRaw(context: Context, key: String, value: String) {
-        val old = cache[key]
-        cache[key] = value
-        NzApplication.appScope.launch {
-            try {
-                dao(context).upsert(TaxonomyEntity(key, value))
-            } catch (e: Exception) {
-                e.printStackTrace()
-                cache[key] = old
-            }
-        }
+        ensureWriter(context)
+        cachePut(key, value)
+        writeQueue.trySend(WriteOp.Upsert(key, value))
     }
 
     fun ensureDefaults(context: Context) {
@@ -422,7 +461,7 @@ object TagSettings {
                 KEY_TAGS to gson.toJson(DEFAULT_TAGS)
             )
             for ((key, json) in defaultsJson) {
-                if (cache[key] == null) {
+                if (cacheGet(key) == null) {
                     writeRaw(context, key, json)
                 }
             }
@@ -441,18 +480,21 @@ object TagSettings {
         val removedToolIds = setOf("tag_tool_doll", "tag_tool_delayring", "tag_tool_toy")
         val eggToyModeKeys = listOf(SessionMode.PAIR.key, SessionMode.SOLO_FEMALE.key)
         val currentTags = getTags(context)
-        for (id in legacyPartnerIds) {
-            if (currentTags.any { it.id == id }) {
-                deleteTag(context, id)
+        if (cacheGet(KEY_LEGACY_CLEANUP_DONE) != "true") {
+            for (id in legacyPartnerIds) {
+                if (currentTags.any { it.id == id }) {
+                    deleteTag(context, id)
+                }
             }
-        }
-        for (tag in currentTags) {
-            if (tag.groupId == LEGACY_GROUP_TOOL && tag.name in removedToolNames) {
-                deleteTag(context, tag.id)
+            for (tag in currentTags) {
+                if (tag.groupId == LEGACY_GROUP_TOOL && tag.name in removedToolNames) {
+                    deleteTag(context, tag.id)
+                }
+                if (tag.id in removedToolIds) {
+                    deleteTag(context, tag.id)
+                }
             }
-            if (tag.id in removedToolIds) {
-                deleteTag(context, tag.id)
-            }
+            writeRaw(context, KEY_LEGACY_CLEANUP_DONE, "true")
         }
         val eggToy = currentTags.firstOrNull { it.id == "tag_tool_eggtoy" }
         if (eggToy != null && eggToy.modeKeys != eggToyModeKeys) {
@@ -576,49 +618,16 @@ object TagSettings {
                 !isTaxonomyUpdated(context)
 
     fun applyTaxonomyUpdate(context: Context) {
-        val groupsJson = gson.toJson(DEFAULT_GROUPS)
-        val tagsJson = gson.toJson(DEFAULT_TAGS)
-        cache.remove(KEY_GROUPS)
-        cache.remove(KEY_TAGS)
-        cache[KEY_GROUPS] = groupsJson
-        cache[KEY_TAGS] = tagsJson
-        cache[KEY_DEFAULTS_SEEDED_V3] = "true"
-        NzApplication.appScope.launch {
-            try {
-                val d = dao(context)
-                d.delete(KEY_GROUPS)
-                d.delete(KEY_TAGS)
-                d.upsert(TaxonomyEntity(KEY_GROUPS, groupsJson))
-                d.upsert(TaxonomyEntity(KEY_TAGS, tagsJson))
-                d.upsert(TaxonomyEntity(KEY_DEFAULTS_SEEDED_V3, "true"))
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }
+        writeRaw(context, KEY_GROUPS, gson.toJson(DEFAULT_GROUPS))
+        writeRaw(context, KEY_TAGS, gson.toJson(DEFAULT_TAGS))
+        writeRaw(context, KEY_DEFAULTS_SEEDED_V3, "true")
     }
 
     fun restoreDefaultTaxonomy(context: Context) {
-        val categoriesJson = gson.toJson(DEFAULT_CATEGORIES)
-        val groupsJson = gson.toJson(DEFAULT_GROUPS)
-        val tagsJson = gson.toJson(DEFAULT_TAGS)
-        cache[KEY_CATEGORIES] = categoriesJson
-        cache[KEY_GROUPS] = groupsJson
-        cache[KEY_TAGS] = tagsJson
-        cache[KEY_DEFAULTS_SEEDED_V3] = "true"
-        NzApplication.appScope.launch {
-            try {
-                val d = dao(context)
-                d.delete(KEY_CATEGORIES)
-                d.delete(KEY_GROUPS)
-                d.delete(KEY_TAGS)
-                d.upsert(TaxonomyEntity(KEY_CATEGORIES, categoriesJson))
-                d.upsert(TaxonomyEntity(KEY_GROUPS, groupsJson))
-                d.upsert(TaxonomyEntity(KEY_TAGS, tagsJson))
-                d.upsert(TaxonomyEntity(KEY_DEFAULTS_SEEDED_V3, "true"))
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }
+        writeRaw(context, KEY_CATEGORIES, gson.toJson(DEFAULT_CATEGORIES))
+        writeRaw(context, KEY_GROUPS, gson.toJson(DEFAULT_GROUPS))
+        writeRaw(context, KEY_TAGS, gson.toJson(DEFAULT_TAGS))
+        writeRaw(context, KEY_DEFAULTS_SEEDED_V3, "true")
     }
 
     private fun ensureModeDefaults(context: Context) {
@@ -728,7 +737,11 @@ object TagSettings {
         writeList(context, KEY_GROUPS, groups)
         writeList(context, KEY_TAGS, tags)
         if (removed.isNotEmpty()) {
-            writeRaw(context, KEY_ARCHIVED_TAGS, gson.toJson(getArchivedTags(context) + removed))
+            writeRaw(
+                context,
+                KEY_ARCHIVED_TAGS,
+                gson.toJson((getArchivedTags(context) + removed).distinctBy { it.id })
+            )
         }
         return true
     }
@@ -785,7 +798,11 @@ object TagSettings {
         val all = getTags(context)
         val target = all.firstOrNull { it.id == id } ?: return
         writeList(context, KEY_TAGS, all.filterNot { it.id == id })
-        writeRaw(context, KEY_ARCHIVED_TAGS, gson.toJson(getArchivedTags(context) + target))
+        writeRaw(
+            context,
+            KEY_ARCHIVED_TAGS,
+            gson.toJson((getArchivedTags(context) + target).distinctBy { it.id })
+        )
     }
 
     fun reorderTags(context: Context, orderedIds: List<String>) {
@@ -832,20 +849,35 @@ object TagSettings {
             val cur = getTags(context).toMutableList()
             for (t in tgs) {
                 val i = cur.indexOfFirst { it.id == t.id }
-                if (i >= 0) cur[i] = t else cur += t
+                if (i >= 0) {
+                    cur[i] = t
+                } else if (cur.none { it.name == t.name }) {
+                    cur += t
+                }
             }
             writeList(context, KEY_TAGS, cur)
+            reconcileArchived(context, cur.map { it.id }.toSet())
         }
     }
 
-    /** 恢复备份时把归档标签合并进本地归档（按 id 去重追加）。 */
-    fun mergeArchivedTags(context: Context, archivedTags: List<TagDef>) {
-        if (archivedTags.isEmpty()) return
-        val cur = getArchivedTags(context).toMutableList()
-        for (t in archivedTags) {
-            if (cur.none { it.id == t.id }) cur += t
+    /** 恢复合并后：活跃标签不再保留在归档；归档列表按 id 去重。 */
+    private fun reconcileArchived(context: Context, activeIds: Set<String>) {
+        val archived = getArchivedTags(context)
+        val pruned = archived.distinctBy { it.id }.filterNot { it.id in activeIds }
+        if (pruned != archived) {
+            writeRaw(context, KEY_ARCHIVED_TAGS, gson.toJson(pruned))
         }
-        writeRaw(context, KEY_ARCHIVED_TAGS, gson.toJson(cur))
+    }
+
+    /** 恢复备份时把归档标签合并进本地归档（去重；当前活跃的标签不进入归档）。 */
+    fun mergeArchivedTags(context: Context, archivedTags: List<TagDef>) {
+        val activeIds = getTags(context).map { it.id }.toSet()
+        val before = getArchivedTags(context)
+        val merged = (before + archivedTags.filter { it.id !in activeIds })
+            .distinctBy { it.id }
+        if (merged != before) {
+            writeRaw(context, KEY_ARCHIVED_TAGS, gson.toJson(merged))
+        }
     }
 
     fun migrateLegacySession(context: Context, original: Session): Session {

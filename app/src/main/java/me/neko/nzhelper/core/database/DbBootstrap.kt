@@ -108,7 +108,6 @@ object DbBootstrap {
                 BackupModules.ALL
             )
             if (!ok) return@withContext false to message
-            TagSettings.preload(app)
             _issue.value = null
             true to "$message（${archivedMessage(archived)}）"
         } catch (t: Throwable) {
@@ -117,7 +116,8 @@ object DbBootstrap {
         }
     }
 
-    private fun rebuildCore(app: Context): List<String> {
+    private suspend fun rebuildCore(app: Context): List<String> {
+        TagSettings.flush()
         AppDatabase.releaseInstance()
         val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         val archived = DatabaseFiles.archive(app, stamp)
