@@ -3,6 +3,7 @@ package me.neko.nzhelper.core.database
 import android.content.Context
 import androidx.core.content.edit
 import me.neko.nzhelper.NzApplication
+import me.neko.nzhelper.core.datastore.TagSettings
 import me.neko.nzhelper.core.database.entity.TaxonomyEntity
 import me.neko.nzhelper.core.database.entity.WebDavConfigEntity
 import me.neko.nzhelper.core.model.RecycleBinItem
@@ -31,7 +32,9 @@ object LegacyMigrator {
 
         migrateSessions(context)
         migrateWebDav(context)
-        migrateTaxonomy(context)
+        if (migrateTaxonomy(context)) {
+            TagSettings.preload(context)
+        }
 
         prefs.edit { putBoolean(MIGRATED_KEY, true) }
     }
@@ -80,9 +83,9 @@ object LegacyMigrator {
         wp.edit { clear() }
     }
 
-    private suspend fun migrateTaxonomy(context: Context) {
+    private suspend fun migrateTaxonomy(context: Context): Boolean {
         val tp = context.getSharedPreferences(TAG_PREFS, Context.MODE_PRIVATE)
-        if (tp.all.isEmpty()) return
+        if (tp.all.isEmpty()) return false
         val dao = AppDatabase.get(context).taxonomyDao()
 
         tp.getString("categories", null)?.let {
@@ -98,6 +101,7 @@ object LegacyMigrator {
             dao.upsert(TaxonomyEntity("defaults_seeded_v1", "true"))
         }
         tp.edit { clear() }
+        return true
     }
 
     private fun readLegacySessions(context: Context): List<Session> {
