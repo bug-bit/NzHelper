@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.util.Base64
 import android.util.Log
+import com.google.gson.JsonParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import me.neko.nzhelper.NzApplication
@@ -11,10 +12,16 @@ import me.neko.nzhelper.core.database.entity.AiConfigEntity
 import me.neko.nzhelper.core.datastore.BackupSettings
 import me.neko.nzhelper.core.datastore.TagSettings
 import me.neko.nzhelper.core.model.BackupModules
+import me.neko.nzhelper.core.model.Session
 import me.neko.nzhelper.core.model.WebDavBackupPayload
 import me.neko.nzhelper.core.security.BackupCipher
 import me.neko.nzhelper.core.security.BackupPasswordUnavailableException
+import me.neko.nzhelper.core.security.PhotoCipher
+import me.neko.nzhelper.core.util.PhotoDebugLog
+import me.neko.nzhelper.core.util.SafFolder
+import me.neko.nzhelper.core.util.SessionPhotoManager
 import me.neko.nzhelper.core.webdav.WebDavSettings
+import me.neko.nzhelper.core.worker.PhotoSyncWorker
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -35,6 +42,13 @@ object BackupRepository {
         Regex("""nzHelper_backup_(auto|manual)_(\d{8}_\d{6}_\d{3})\.nz""")
     private const val CONNECT_TIMEOUT = 15_000L
     private const val READ_TIMEOUT = 30_000L
+
+    private const val PHOTO_DIR_NAME = "image"
+    private const val PHOTO_FILE_EXT = ".nzimg"
+    private const val META_FILE_EXT = ".meta"
+    private const val PHOTO_REGISTRY_PREFS = "webdav_photo_registry"
+    private const val PHOTO_CLEANUP_TIME_KEY = "last_photo_cleanup"
+    private const val PHOTO_CLEANUP_INTERVAL = 24 * 60 * 60 * 1000L
 
     enum class BackupType { AUTO, MANUAL }
 
@@ -116,15 +130,17 @@ object BackupRepository {
         }
     }
 
-    private fun ensureRemoteDirectory(context: Context): Boolean {
+    private fun ensureRemoteDirectory(context: Context): Boolean =
+        ensureRemotePath(context, emptyList())
+
+    private fun ensureRemotePath(context: Context, extraSegments: List<String>): Boolean {
         val baseUrl = WebDavSettings.getUrl(context).trimEnd('/')
         val remotePath = WebDavSettings.getRemotePath(context).trim().trimEnd('/')
-        if (remotePath.isBlank() || remotePath == "/") return true
-
         val auth = buildAuthHeader(context) ?: return false
         val client = okHttpClient
 
-        val segments = remotePath.split("/").filter { it.isNotBlank() }
+        val segments = remotePath.split("/").filter { it.isNotBlank() } + extraSegments
+        if (segments.isEmpty()) return true
         var currentUrl = baseUrl
 
         for (segment in segments) {
@@ -179,15 +195,24 @@ object BackupRepository {
         } else emptyMap()
 
         val payload = WebDavBackupPayload(
-            version = 3,
+            version = 4,
             exportedAt = System.currentTimeMillis(),
-            sessions = if (modules.sessions) SessionRepository.loadSessions(context) else emptyList(),
-            recycleBin = if (modules.recycleBin) RecycleRepository.loadRecycleBin(context) else emptyList(),
+            sessions = if (modules.sessions) {
+                val all = SessionRepository.loadSessions(context)
+                if (modules.images) all else all.map { it.copy(photos = emptyList()) }
+            } else emptyList(),
+            recycleBin = if (modules.recycleBin) {
+                val all = RecycleRepository.loadRecycleBin(context)
+                if (modules.images) all else all.map {
+                    it.copy(session = it.session.copy(photos = emptyList()))
+                }
+            } else emptyList(),
             categories = if (modules.taxonomy) TagSettings.getCategories(context) else emptyList(),
             tagGroups = if (modules.taxonomy) TagSettings.getGroups(context) else emptyList(),
             tags = if (modules.taxonomy) TagSettings.getTags(context) else emptyList(),
             archivedTags = if (modules.taxonomy) TagSettings.getArchivedTags(context) else emptyList(),
-            aiConfig = aiConfigMap
+            aiConfig = aiConfigMap,
+            imageKey = if (modules.images) PhotoCipher.getImageKeyBase64(context) else null
         )
         val json = gson.toJson(payload)
         BackupCipher.encrypt(context, json.toByteArray(Charsets.UTF_8))
@@ -250,6 +275,9 @@ object BackupRepository {
                     payload.tagGroups.orEmpty().size +
                     payload.tags.orEmpty().size
         val aiConfigCount: Int get() = payload.aiConfig?.size ?: 0
+        val imageCount: Int
+            get() = payload.sessions.orEmpty().sumOf { it.photos.size } +
+                    payload.recycleBin.orEmpty().sumOf { it.session.photos.size }
     }
 
     suspend fun previewNzBytes(
@@ -345,11 +373,21 @@ object BackupRepository {
                 sessions = modules.sessions,
                 recycleBin = false,
                 taxonomy = false,
-                aiConfig = false
+                aiConfig = false,
+                images = false
             )
         } else {
             modules
         }
+        if (effective.images) {
+            PhotoCipher.adoptImageKeyIfAbsent(context, preview.payload.imageKey)
+        }
+        PhotoDebugLog.log(
+            context,
+            "apply: modules=$effective legacy=${preview.legacySessionsOnly} " +
+                    "imageKey=${preview.payload.imageKey != null} photos=${preview.imageCount} " +
+                    "sessions=${preview.sessionCount} recycle=${preview.recycleCount}"
+        )
         val (addedS, addedR) = applyPayload(context, preview.payload, effective)
         val parts = mutableListOf<String>()
         if (effective.sessions) parts += "记录 +$addedS"
@@ -368,10 +406,26 @@ object BackupRepository {
                 return@withContext false to "未配置 WebDAV 服务器"
             }
             try {
+                val backupName = backupFileName(type, System.currentTimeMillis())
+                PhotoDebugLog.log(context, "backup start: type=$type modules=$modules name=$backupName")
+                val imageSessions = if (modules.images) {
+                    buildList {
+                        if (modules.sessions) addAll(SessionRepository.loadSessions(context))
+                        if (modules.recycleBin) {
+                            addAll(RecycleRepository.loadRecycleBin(context).map { it.session })
+                        }
+                    }.distinctBy { safeRecordKey(it) }
+                } else emptyList()
+
+                if (modules.images) {
+                    uploadPhotosToWebDav(context, imageSessions)
+                    uploadBackupMeta(context, backupName, imageSessions)
+                }
+
                 val data = exportNzBytes(context, modules)
                 val mediaType = "application/octet-stream".toMediaTypeOrNull()
 
-                val url = buildFullUrl(context, backupFileName(type, System.currentTimeMillis()))
+                val url = buildFullUrl(context, backupName)
                 val auth = buildAuthHeader(context)
                     ?: return@withContext false to "未配置 WebDAV 服务器"
 
@@ -390,6 +444,10 @@ object BackupRepository {
                     val currentTime = System.currentTimeMillis()
                     WebDavSettings.setLastBackupTime(context, currentTime)
                     pruneOldBackups(context, type)
+
+                    if (modules.images) {
+                        maybeCleanupOrphanPhotos(context, type)
+                    }
 
                     val timeStr = SimpleDateFormat(
                         "yyyy-MM-dd HH:mm:ss", Locale.getDefault()
@@ -434,7 +492,16 @@ object BackupRepository {
                 val body = resp.body.bytes()
 
                 if (BackupCipher.isNzFile(body)) {
-                    return@withContext previewNzBytes(context, body)
+                    val result = previewNzBytes(context, body)
+                    result.first?.let { p ->
+                        PhotoDebugLog.log(
+                            context,
+                            "cloud preview $fileName imageKey=${p.payload.imageKey != null} " +
+                                    "photos=${p.imageCount} sessions=${p.sessionCount} " +
+                                    "recycle=${p.recycleCount} legacy=${p.legacySessionsOnly}"
+                        )
+                    }
+                    return@withContext result
                 }
 
                 val text = String(body, Charsets.UTF_8)
@@ -621,6 +688,7 @@ object BackupRepository {
             if (!deleteRemoteFile(url, auth)) {
                 Log.w("BackupRepository", "清理过期备份失败: ${file.fileName}")
             }
+            deleteRemoteFile(buildFullUrl(context, metaFileName(file.fileName)), auth)
         }
     }
 
@@ -662,4 +730,529 @@ object BackupRepository {
         if (!WebDavSettings.isConfigured(context)) return
         backupToWebDav(context, BackupModules.ALL, BackupType.AUTO)
     }
+
+    // ── 图片备份：本地文件夹导出/导入 ──
+
+    private fun safeRecordKey(session: Session): String =
+        Mappers.sessionKey(session).replace(':', '-')
+
+    private fun photoUrlPath(recordKey: String, photoId: String): String =
+        "$PHOTO_DIR_NAME/$recordKey/$photoId$PHOTO_FILE_EXT"
+
+    private fun metaFileName(backupFileName: String): String =
+        backupFileName.removeSuffix(".nz") + META_FILE_EXT
+
+    private suspend fun collectPhotoSessions(
+        context: Context,
+        modules: BackupModules
+    ): List<Session> = buildList {
+        if (modules.sessions) addAll(SessionRepository.loadSessions(context))
+        if (modules.recycleBin) {
+            addAll(RecycleRepository.loadRecycleBin(context).map { it.session })
+        }
+    }.distinctBy { safeRecordKey(it) }
+
+    suspend fun exportToFolder(
+        context: Context,
+        treeUri: Uri,
+        modules: BackupModules
+    ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
+        try {
+            val folder = SafFolder(context, treeUri)
+            if (folder.listChildren().isNotEmpty()) {
+                return@withContext false to "所选文件夹不为空，请选择空文件夹"
+            }
+            val dataName = backupFileName(BackupType.MANUAL, System.currentTimeMillis())
+            val dataEntry = folder.createFile(
+                folder.rootDocId(),
+                dataName,
+                "application/octet-stream"
+            ) ?: return@withContext false to "无法创建备份文件"
+            if (!folder.writeBytes(dataEntry, exportNzBytes(context, modules))) {
+                return@withContext false to "无法写入备份文件"
+            }
+
+            var photoCount = 0
+            if (modules.images) {
+                val imagesDir = folder.createDirectory(folder.rootDocId(), PHOTO_DIR_NAME)
+                if (imagesDir != null) {
+                    for (session in collectPhotoSessions(context, modules)) {
+                        if (session.photos.isEmpty()) continue
+                        val recordDir = folder.createDirectory(
+                            imagesDir.docId,
+                            safeRecordKey(session)
+                        ) ?: continue
+                        for (photo in session.photos) {
+                            val source = SessionPhotoManager.photoFile(context, photo.id)
+                            if (!source.exists()) continue
+                            val encrypted = try {
+                                PhotoCipher.encrypt(context, source.readBytes())
+                            } catch (e: Exception) {
+                                e.printStackTrace()
+                                continue
+                            }
+                            val entry = folder.createFile(
+                                recordDir.docId,
+                                photo.id + PHOTO_FILE_EXT,
+                                "application/octet-stream"
+                            ) ?: continue
+                            if (folder.writeBytes(entry, encrypted)) photoCount++
+                        }
+                    }
+                }
+            }
+            true to if (photoCount > 0) {
+                "导出成功（含 $photoCount 张图片）"
+            } else {
+                "导出成功"
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            false to "导出失败: ${e.message ?: "未知错误"}"
+        }
+    }
+
+    suspend fun previewFromFolder(
+        context: Context,
+        treeUri: Uri
+    ): Pair<BackupPreview?, String> = withContext(Dispatchers.IO) {
+        try {
+            val folder = SafFolder(context, treeUri)
+            val dataEntry = folder.listChildren()
+                .filter { !it.isDir && it.name.endsWith(".nz") }
+                .maxByOrNull { it.name }
+            if (dataEntry == null) {
+                return@withContext null to "所选文件夹中没有备份数据文件"
+            }
+            val bytes = folder.readBytes(dataEntry)
+                ?: return@withContext null to "无法读取备份文件"
+            previewNzBytes(context, bytes)
+        } catch (e: Exception) {
+            e.printStackTrace()
+            null to "读取备份失败: ${e.message ?: "未知错误"}"
+        }
+    }
+
+    suspend fun restorePhotosFromFolder(
+        context: Context,
+        treeUri: Uri,
+        preview: BackupPreview,
+        modules: BackupModules
+    ): Int = withContext(Dispatchers.IO) {
+        if (!modules.images || preview.legacySessionsOnly) return@withContext 0
+        PhotoCipher.adoptImageKeyIfAbsent(context, preview.payload.imageKey)
+        val key = try {
+            Base64.decode(PhotoCipher.getImageKeyBase64(context), Base64.NO_WRAP)
+        } catch (_: Exception) {
+            return@withContext 0
+        }
+        val folder = SafFolder(context, treeUri)
+        val imagesDir = folder.listChildren()
+            .firstOrNull { it.isDir && it.name == PHOTO_DIR_NAME }
+            ?: return@withContext 0
+
+        val filesById = mutableMapOf<String, SafFolder.Entry>()
+        folder.listChildren(imagesDir.docId).filter { it.isDir }.forEach { recordDir ->
+            folder.listChildren(recordDir.docId).forEach { file ->
+                if (!file.isDir && file.name.endsWith(PHOTO_FILE_EXT)) {
+                    filesById[file.name.removeSuffix(PHOTO_FILE_EXT)] = file
+                }
+            }
+        }
+
+        val sessions = buildList {
+            if (modules.sessions) addAll(preview.payload.sessions.orEmpty())
+            if (modules.recycleBin) {
+                addAll(preview.payload.recycleBin.orEmpty().map { it.session })
+            }
+        }
+        var restored = 0
+        var failed = 0
+        sessions.forEach { session ->
+            session.photos.forEach inner@{ photo ->
+                val target = SessionPhotoManager.photoFile(context, photo.id)
+                if (target.exists()) return@inner
+                val entry = filesById[photo.id] ?: run {
+                    failed++
+                    return@inner
+                }
+                val bytes = folder.readBytes(entry) ?: run {
+                    failed++
+                    return@inner
+                }
+                val plain = PhotoCipher.decryptWithKey(key, bytes) ?: run {
+                    failed++
+                    return@inner
+                }
+                if (runCatching { target.outputStream().use { it.write(plain) } }.isSuccess) {
+                    restored++
+                } else {
+                    failed++
+                }
+            }
+        }
+        PhotoDebugLog.log(
+            context,
+            "folder restore: dirFiles=${filesById.size} sessions=${sessions.size} " +
+                    "restored=$restored failed=$failed"
+        )
+        if (restored > 0) SessionPhotoManager.notifyPhotosChanged()
+        restored
+    }
+
+    // ── 图片备份：WebDAV 增量上传与清理 ──
+
+    private fun registryPrefs(context: Context) =
+        context.getSharedPreferences(PHOTO_REGISTRY_PREFS, Context.MODE_PRIVATE)
+
+    private fun photoRegistryIdentity(context: Context): String =
+        "${WebDavSettings.getUrl(context)}|${WebDavSettings.getRemotePath(context)}|" +
+                WebDavSettings.getUsername(context)
+
+    private fun loadUploadedPhotoKeys(context: Context): MutableSet<String> =
+        (registryPrefs(context)
+            .getStringSet(photoRegistryIdentity(context), emptySet()) ?: emptySet())
+            .toMutableSet()
+
+    private fun saveUploadedPhotoKeys(context: Context, keys: Set<String>) {
+        registryPrefs(context).edit()
+            .putStringSet(photoRegistryIdentity(context), keys)
+            .apply()
+    }
+
+    private suspend fun uploadPhotosToWebDav(context: Context, sessions: List<Session>) {
+        if (sessions.isEmpty()) return
+        val auth = buildAuthHeader(context) ?: return
+        if (!ensureRemotePath(context, listOf(PHOTO_DIR_NAME))) return
+        val uploaded = loadUploadedPhotoKeys(context)
+        val mediaType = "application/octet-stream".toMediaTypeOrNull()
+        var changed = false
+        var uploadedCount = 0
+        var failedCount = 0
+
+        for (session in sessions) {
+            val recordKey = safeRecordKey(session)
+            for (photo in session.photos) {
+                val registryKey = "$recordKey/${photo.id}"
+                if (registryKey in uploaded) continue
+                val file = SessionPhotoManager.photoFile(context, photo.id)
+                if (!file.exists()) continue
+                val encrypted = try {
+                    PhotoCipher.encrypt(context, file.readBytes())
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                    continue
+                }
+                val url = buildFullUrl(context, photoUrlPath(recordKey, photo.id))
+                var code = tryPut(url, auth, encrypted, mediaType)
+                if (code == 409) {
+                    code = if (ensureRemotePath(context, listOf(PHOTO_DIR_NAME, recordKey))) {
+                        tryPut(url, auth, encrypted, mediaType)
+                    } else {
+                        -1
+                    }
+                }
+                if (code in 200..299) {
+                    uploaded += registryKey
+                    changed = true
+                    uploadedCount++
+                } else {
+                    failedCount++
+                }
+            }
+        }
+        if (changed) saveUploadedPhotoKeys(context, uploaded)
+        if (uploadedCount > 0 || failedCount > 0) {
+            PhotoDebugLog.log(
+                context,
+                "upload: new=$uploadedCount failed=$failedCount"
+            )
+        }
+    }
+
+    private fun uploadBackupMeta(
+        context: Context,
+        backupName: String,
+        sessions: List<Session>
+    ): Boolean {
+        val auth = buildAuthHeader(context) ?: return false
+        val records = sessions.map { safeRecordKey(it) }.distinct()
+        val json = gson.toJson(mapOf("records" to records))
+        val encrypted = try {
+            PhotoCipher.encrypt(context, json.toByteArray(Charsets.UTF_8))
+        } catch (e: Exception) {
+            e.printStackTrace()
+            return false
+        }
+        val mediaType = "application/octet-stream".toMediaTypeOrNull()
+        val url = buildFullUrl(context, metaFileName(backupName))
+        var code = tryPut(url, auth, encrypted, mediaType)
+        if (code == 409) {
+            code = if (ensureRemoteDirectory(context)) {
+                tryPut(url, auth, encrypted, mediaType)
+            } else {
+                -1
+            }
+        }
+        val ok = code in 200..299
+        if (!ok) PhotoDebugLog.log(context, "meta upload fail code=$code")
+        return ok
+    }
+
+    private suspend fun maybeCleanupOrphanPhotos(context: Context, type: BackupType) {
+        val last = registryPrefs(context).getLong(PHOTO_CLEANUP_TIME_KEY, 0L)
+        val now = System.currentTimeMillis()
+        if (type != BackupType.MANUAL && now - last < PHOTO_CLEANUP_INTERVAL) return
+        registryPrefs(context).edit().putLong(PHOTO_CLEANUP_TIME_KEY, now).apply()
+        try {
+            cleanupOrphanPhotos(context)
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+    }
+
+    private data class RemoteChild(val name: String, val isDir: Boolean)
+
+    private fun parseRemoteChildren(body: ByteArray): List<RemoteChild> {
+        val result = mutableListOf<RemoteChild>()
+        try {
+            val parser = android.util.Xml.newPullParser()
+            parser.setInput(body.inputStream(), "UTF-8")
+            var eventType = parser.eventType
+            var href: String? = null
+            var inHref = false
+            var isCollection = false
+            while (eventType != XmlPullParser.END_DOCUMENT) {
+                when (eventType) {
+                    XmlPullParser.START_TAG -> when (parser.name) {
+                        "response" -> {
+                            href = null
+                            isCollection = false
+                        }
+
+                        "href" -> inHref = true
+                        "collection" -> isCollection = true
+                    }
+
+                    XmlPullParser.TEXT -> if (inHref) href = parser.text
+                    XmlPullParser.END_TAG -> when (parser.name) {
+                        "href" -> inHref = false
+                        "response" -> {
+                            val name = href?.let { decodeFileNameFromHref(it) }
+                            if (!name.isNullOrBlank()) {
+                                result += RemoteChild(name, isCollection)
+                            }
+                        }
+                    }
+                }
+                eventType = parser.next()
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        return result
+    }
+
+    private fun listRemoteChildren(
+        context: Context,
+        auth: String,
+        relativePath: String
+    ): List<RemoteChild> {
+        val normalized = relativePath.trim('/')
+        val url = buildFullUrl(context, if (normalized.isEmpty()) "/" else "$normalized/")
+        val propfindBody = "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
+                "<d:propfind xmlns:d=\"DAV:\">" +
+                "<d:prop><d:resourcetype/></d:prop>" +
+                "</d:propfind>"
+        val request = Request.Builder()
+            .url(url)
+            .method("PROPFIND", propfindBody.toRequestBody("application/xml".toMediaTypeOrNull()))
+            .header("Authorization", auth)
+            .header("Depth", "1")
+            .build()
+        return try {
+            okHttpClient.newCall(request).execute().use { resp ->
+                if (!(resp.isSuccessful || resp.code == 207)) return emptyList()
+                parseRemoteChildren(resp.body.bytes())
+            }.filter { child ->
+                child.name.isNotBlank() &&
+                        child.name != normalized.substringAfterLast('/')
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+            emptyList()
+        }
+    }
+
+    private fun deleteRemoteFolder(
+        context: Context,
+        auth: String,
+        relativePath: String
+    ): Boolean {
+        val normalized = relativePath.trim('/')
+        var ok = true
+        listRemoteChildren(context, auth, normalized).forEach { child ->
+            val childPath = "$normalized/${child.name}"
+            val url = buildFullUrl(context, if (child.isDir) "$childPath/" else childPath)
+            if (!deleteRemoteFile(url, auth)) ok = false
+        }
+        val folderUrl = buildFullUrl(context, "$normalized/")
+        return deleteRemoteFile(folderUrl, auth) && ok
+    }
+
+    private suspend fun cleanupOrphanPhotos(context: Context) {
+        val (files, _) = listWebDavBackups(context)
+        val backups = files.filter { !it.legacy }
+        if (backups.isEmpty()) {
+            PhotoDebugLog.log(context, "cleanup: no current backups, skip")
+            return
+        }
+        val auth = buildAuthHeader(context) ?: return
+        val key = try {
+            Base64.decode(PhotoCipher.getImageKeyBase64(context), Base64.NO_WRAP)
+        } catch (_: Exception) {
+            return
+        }
+
+        val referenced = mutableSetOf<String>()
+        for (file in backups) {
+            val request = Request.Builder()
+                .url(buildFullUrl(context, metaFileName(file.fileName)))
+                .get()
+                .header("Authorization", auth)
+                .build()
+            val body = try {
+                okHttpClient.newCall(request).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        PhotoDebugLog.log(
+                            context,
+                            "cleanup: meta missing ${file.fileName} code=${resp.code}"
+                        )
+                        return
+                    }
+                    resp.body.bytes()
+                }
+            } catch (e: Exception) {
+                PhotoDebugLog.logThrowable(context, "cleanup: meta error ${file.fileName}", e)
+                return
+            }
+            val plain = PhotoCipher.decryptWithKey(key, body)
+            if (plain == null) {
+                PhotoDebugLog.log(context, "cleanup: meta decrypt fail ${file.fileName}")
+                return
+            }
+            val records = try {
+                JsonParser.parseString(String(plain, Charsets.UTF_8))
+                    .asJsonObject.getAsJsonArray("records")
+                    ?.mapNotNull { it.asString }
+                    ?: return
+            } catch (e: Exception) {
+                PhotoDebugLog.log(context, "cleanup: meta parse fail ${file.fileName}")
+                return
+            }
+            referenced += records
+        }
+
+        val uploaded = loadUploadedPhotoKeys(context)
+        var registryChanged = false
+        var deletedFolders = 0
+        listRemoteChildren(context, auth, "$PHOTO_DIR_NAME/")
+            .filter { it.isDir && it.name !in referenced }
+            .forEach { folder ->
+                deleteRemoteFolder(context, auth, "$PHOTO_DIR_NAME/${folder.name}")
+                deletedFolders++
+                if (uploaded.removeAll { it.startsWith(folder.name + "/") }) {
+                    registryChanged = true
+                }
+            }
+        if (registryChanged) saveUploadedPhotoKeys(context, uploaded)
+        PhotoDebugLog.log(
+            context,
+            "cleanup: backups=${backups.size} referenced=${referenced.size} deleted=$deletedFolders"
+        )
+    }
+
+    // ── 图片备份：WebDAV 恢复下载 ──
+
+    fun queuePhotoDownload(context: Context) {
+        PhotoSyncWorker.enqueue(context)
+    }
+
+    suspend fun downloadMissingPhotosFromWebDav(context: Context): Int =
+        withContext(Dispatchers.IO) {
+            WebDavSettings.preload(context)
+            if (!WebDavSettings.isConfigured(context)) {
+                PhotoDebugLog.log(context, "download: not configured")
+                return@withContext 0
+            }
+            val auth = buildAuthHeader(context) ?: run {
+                PhotoDebugLog.log(context, "download: no auth header")
+                return@withContext 0
+            }
+            val key = try {
+                Base64.decode(PhotoCipher.getImageKeyBase64(context), Base64.NO_WRAP)
+            } catch (_: Exception) {
+                PhotoDebugLog.log(context, "download: image key unavailable")
+                return@withContext 0
+            }
+            val sessions = buildList {
+                addAll(SessionRepository.loadSessions(context))
+                addAll(RecycleRepository.loadRecycleBin(context).map { it.session })
+            }.distinctBy { safeRecordKey(it) }
+
+            val totalPhotos = sessions.sumOf { it.photos.size }
+            val missing = sessions.sumOf { session ->
+                session.photos.count { !SessionPhotoManager.photoFile(context, it.id).exists() }
+            }
+            PhotoDebugLog.log(
+                context,
+                "download: sessions=${sessions.size} photos=$totalPhotos missing=$missing"
+            )
+
+            var restored = 0
+            var failed = 0
+            for (session in sessions) {
+                val recordKey = safeRecordKey(session)
+                for (photo in session.photos) {
+                    val target = SessionPhotoManager.photoFile(context, photo.id)
+                    if (target.exists()) continue
+                    val request = Request.Builder()
+                        .url(buildFullUrl(context, photoUrlPath(recordKey, photo.id)))
+                        .get()
+                        .header("Authorization", auth)
+                        .build()
+                    val (plain, code) = try {
+                        okHttpClient.newCall(request).execute().use { resp ->
+                            if (!resp.isSuccessful) {
+                                null to resp.code
+                            } else {
+                                val bytes = resp.body.bytes()
+                                PhotoCipher.decryptWithKey(key, bytes) to resp.code
+                            }
+                        }
+                    } catch (e: Exception) {
+                        PhotoDebugLog.logThrowable(context, "download error $recordKey/${photo.id}", e)
+                        null to -1
+                    }
+                    if (plain == null) {
+                        failed++
+                        PhotoDebugLog.log(
+                            context,
+                            "download fail $recordKey/${photo.id} code=$code"
+                        )
+                        continue
+                    }
+                    if (runCatching { target.outputStream().use { it.write(plain) } }.isSuccess) {
+                        restored++
+                        if (restored % 5 == 0) SessionPhotoManager.notifyPhotosChanged()
+                    } else {
+                        failed++
+                        PhotoDebugLog.log(context, "download write fail $recordKey/${photo.id}")
+                    }
+                }
+            }
+            if (restored > 0) SessionPhotoManager.notifyPhotosChanged()
+            PhotoDebugLog.log(context, "download done: restored=$restored failed=$failed")
+            restored
+        }
 }

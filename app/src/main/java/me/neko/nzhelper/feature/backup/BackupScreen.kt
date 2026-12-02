@@ -30,7 +30,9 @@ import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.InsertDriveFile
 import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Recycling
 import androidx.compose.material.icons.outlined.Sell
 import androidx.compose.material.icons.outlined.Update
@@ -110,6 +112,8 @@ fun BackupScreen(
     var showBackupPasswordDialog by remember { mutableStateOf(false) }
 
     var pendingExportModules by remember { mutableStateOf<BackupModules?>(null) }
+    var pendingFolderExportModules by remember { mutableStateOf<BackupModules?>(null) }
+    var exporting by remember { mutableStateOf(false) }
     var exportCounts by remember { mutableStateOf<ModuleCounts?>(null) }
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
@@ -134,6 +138,20 @@ fun BackupScreen(
     var showDocExportDialog by remember { mutableStateOf(false) }
     var pendingDocModules by remember { mutableStateOf<BackupModules?>(null) }
     var docExporting by remember { mutableStateOf(false) }
+
+    val folderExportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri: Uri? ->
+        val modules = pendingFolderExportModules
+        pendingFolderExportModules = null
+        if (uri == null || modules == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            exporting = true
+            val (_, msg) = BackupRepository.exportToFolder(context, uri, modules)
+            exporting = false
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        }
+    }
 
     fun writeDocument(uri: Uri?, format: DocumentExporter.Format) {
         val modules = pendingDocModules
@@ -169,8 +187,10 @@ fun BackupScreen(
     ) { uri: Uri? -> writeDocument(uri, DocumentExporter.Format.DOCX) }
 
     suspend fun loadLocalCounts(): ModuleCounts {
-        val sessions = SessionRepository.loadSessions(context).size
-        val recycle = RecycleRepository.loadRecycleBin(context).size
+        val sessionList = SessionRepository.loadSessions(context)
+        val recycleList = RecycleRepository.loadRecycleBin(context)
+        val sessions = sessionList.size
+        val recycle = recycleList.size
         val taxonomy = TagSettings.getCategories(context).size +
                 TagSettings.getGroups(context).size +
                 TagSettings.getTags(context).size
@@ -179,11 +199,14 @@ fun BackupScreen(
         } catch (_: Exception) {
             0
         }
-        return ModuleCounts(sessions, recycle, taxonomy, aiConfig)
+        val images = sessionList.sumOf { it.photos.size } +
+                recycleList.sumOf { it.session.photos.size }
+        return ModuleCounts(sessions, recycle, taxonomy, aiConfig, images)
     }
 
     var importing by remember { mutableStateOf(false) }
     var pendingImportPreview by remember { mutableStateOf<BackupRepository.BackupPreview?>(null) }
+    var pendingImportFolderUri by remember { mutableStateOf<Uri?>(null) }
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
@@ -195,6 +218,25 @@ fun BackupScreen(
                 if (preview == null) {
                     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                 } else {
+                    pendingImportFolderUri = null
+                    pendingImportPreview = preview
+                }
+            }
+        }
+    }
+
+    val folderImportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri: Uri? ->
+        uri?.let {
+            importing = true
+            scope.launch {
+                val (preview, msg) = BackupRepository.previewFromFolder(context, it)
+                importing = false
+                if (preview == null) {
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                } else {
+                    pendingImportFolderUri = it
                     pendingImportPreview = preview
                 }
             }
@@ -289,14 +331,26 @@ fun BackupScreen(
                         SettingsItem(
                             icon = Icons.Outlined.Upload,
                             title = "导出数据",
-                            subtitle = "将所选内容加密导出为备份文件，恢复时需输入密码验证",
+                            subtitle = "将所选内容加密导出；包含图片时导出为「数据文件 + 图片文件夹」",
                             onClick = {
-                                scope.launch {
-                                    exportCounts = loadLocalCounts()
-                                    pendingExportModules = BackupModules.ALL
+                                if (!exporting) {
+                                    scope.launch {
+                                        exportCounts = loadLocalCounts()
+                                        pendingExportModules = BackupModules.ALL
+                                    }
                                 }
                             },
-                            trailingContent = { TrailingArrowIcon() }
+                            enabled = !exporting,
+                            trailingContent = {
+                                if (exporting) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                } else {
+                                    TrailingArrowIcon()
+                                }
+                            }
                         )
                     }
                     item {
@@ -326,16 +380,10 @@ fun BackupScreen(
                     item {
                         SettingsItem(
                             icon = Icons.Outlined.Download,
-                            title = "导入数据",
-                            subtitle = "从备份文件选择要恢复的内容",
+                            title = "导入文件夹备份",
+                            subtitle = "从导出的备份文件夹恢复（数据 + 图片）",
                             onClick = {
-                                importLauncher.launch(
-                                    arrayOf(
-                                        "application/octet-stream",
-                                        "application/json",
-                                        "text/plain"
-                                    )
-                                )
+                                folderImportLauncher.launch(null)
                             },
                             enabled = !importing,
                             trailingContent = {
@@ -348,6 +396,24 @@ fun BackupScreen(
                                     TrailingArrowIcon()
                                 }
                             }
+                        )
+                    }
+                    item {
+                        SettingsItem(
+                            icon = Icons.Outlined.InsertDriveFile,
+                            title = "导入单文件备份",
+                            subtitle = "恢复旧版单文件 .nz / JSON 备份（不含图片）",
+                            onClick = {
+                                importLauncher.launch(
+                                    arrayOf(
+                                        "application/octet-stream",
+                                        "application/json",
+                                        "text/plain"
+                                    )
+                                )
+                            },
+                            enabled = !importing,
+                            trailingContent = { TrailingArrowIcon() }
                         )
                     }
                 }
@@ -474,9 +540,17 @@ fun BackupScreen(
                     if (selected.noneSelected) {
                         Toast.makeText(context, "请至少选择一项", Toast.LENGTH_SHORT).show()
                     } else {
-                        pendingExportModules = selected
+                        pendingExportModules = null
                         exportCounts = null
-                        exportLauncher.launch("NzHelper_Backup_${System.currentTimeMillis()}.nz")
+                        if (selected.images) {
+                            pendingFolderExportModules = selected
+                            folderExportLauncher.launch(null)
+                        } else {
+                            pendingExportModules = selected
+                            exportLauncher.launch(
+                                "NzHelper_Backup_${System.currentTimeMillis()}.nz"
+                            )
+                        }
                     }
                 },
                 onDismiss = {
@@ -522,19 +596,32 @@ fun BackupScreen(
                 sessions = preview.sessionCount,
                 recycleBin = preview.recycleCount,
                 taxonomy = preview.taxonomyCount,
-                aiConfig = preview.aiConfigCount
+                aiConfig = preview.aiConfigCount,
+                images = preview.imageCount
             ),
             legacySessionsOnly = preview.legacySessionsOnly,
             onConfirm = { selected ->
                 pendingImportPreview = null
+                val folderUri = pendingImportFolderUri
+                pendingImportFolderUri = null
                 importing = true
                 scope.launch {
-                    val (_, msg) = BackupRepository.applyPreview(context, preview, selected)
+                    val (_, baseMsg) = BackupRepository.applyPreview(context, preview, selected)
+                    var msg = baseMsg
+                    if (selected.images && folderUri != null) {
+                        val restored = BackupRepository.restorePhotosFromFolder(
+                            context, folderUri, preview, selected
+                        )
+                        if (restored > 0) msg += "，图片 +$restored"
+                    }
                     importing = false
                     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                 }
             },
-            onDismiss = { pendingImportPreview = null }
+            onDismiss = {
+                pendingImportPreview = null
+                pendingImportFolderUri = null
+            }
         )
     }
 
@@ -582,14 +669,21 @@ fun BackupScreen(
                 sessions = preview.sessionCount,
                 recycleBin = preview.recycleCount,
                 taxonomy = preview.taxonomyCount,
-                aiConfig = preview.aiConfigCount
+                aiConfig = preview.aiConfigCount,
+                images = preview.imageCount
             ),
             legacySessionsOnly = preview.legacySessionsOnly,
             onConfirm = { selected ->
                 pendingWebDavRestorePreview = null
                 webDavRestoring = true
                 scope.launch {
-                    val (_, msg) = BackupRepository.applyPreview(context, preview, selected)
+                    val (_, baseMsg) = BackupRepository.applyPreview(context, preview, selected)
+                    val msg = if (selected.images && !preview.legacySessionsOnly) {
+                        BackupRepository.queuePhotoDownload(context)
+                        "$baseMsg，图片将在后台恢复"
+                    } else {
+                        baseMsg
+                    }
                     webDavRestoring = false
                     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                 }
@@ -675,7 +769,8 @@ private data class ModuleCounts(
     val sessions: Int,
     val recycleBin: Int,
     val taxonomy: Int,
-    val aiConfig: Int = 0
+    val aiConfig: Int = 0,
+    val images: Int = 0
 )
 
 @Composable
@@ -693,6 +788,7 @@ private fun BackupModuleDialog(
     var recycleBin by remember { mutableStateOf(modules.recycleBin && !legacySessionsOnly) }
     var taxonomy by remember { mutableStateOf(modules.taxonomy && !legacySessionsOnly) }
     var aiConfig by remember { mutableStateOf(modules.aiConfig && !legacySessionsOnly) }
+    var images by remember { mutableStateOf(modules.images && !legacySessionsOnly) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -741,12 +837,20 @@ private fun BackupModuleDialog(
                     enabled = !legacySessionsOnly,
                     onCheckedChange = { aiConfig = it }
                 )
+                ModuleRow(
+                    icon = Icons.Outlined.PhotoLibrary,
+                    label = "记忆",
+                    count = counts.images,
+                    checked = images,
+                    enabled = !legacySessionsOnly,
+                    onCheckedChange = { images = it }
+                )
             }
         },
         confirmButton = {
             Button(
                 onClick = {
-                    onConfirm(BackupModules(sessions, recycleBin, taxonomy, aiConfig))
+                    onConfirm(BackupModules(sessions, recycleBin, taxonomy, aiConfig, images))
                 },
                 modifier = Modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.large,

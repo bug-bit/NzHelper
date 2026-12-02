@@ -24,7 +24,10 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -43,6 +46,8 @@ import me.neko.nzhelper.core.model.SessionMode
 import me.neko.nzhelper.core.model.allTagIds
 import me.neko.nzhelper.core.model.sessionMode
 import me.neko.nzhelper.core.util.formatTime
+import me.neko.nzhelper.ui.component.photo.PhotoStrip
+import me.neko.nzhelper.ui.component.photo.PhotoViewerDialog
 import me.neko.nzhelper.ui.component.tag.TagChip
 import java.time.format.DateTimeFormatter
 
@@ -54,6 +59,7 @@ fun SessionDetailDialog(
     onEditClick: () -> Unit
 ) {
     val context = LocalContext.current
+    var viewerIndex by remember { mutableStateOf<Int?>(null) }
     val categoryName = remember(session.categoryId) {
         TagSettings.getCategory(context, session.categoryId)?.name ?: ""
     }
@@ -161,6 +167,28 @@ fun SessionDetailDialog(
                     }
                 }
 
+                if (session.photos.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(MaterialTheme.shapes.large)
+                            .background(MaterialTheme.colorScheme.surfaceContainerLowest.copy(alpha = 0.3f))
+                            .padding(16.dp)
+                    ) {
+                        Text(
+                            "记忆",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        PhotoStrip(
+                            photos = session.photos,
+                            onPhotoClick = { viewerIndex = it },
+                            thumbnailSize = 72.dp
+                        )
+                    }
+                }
+
                 if (session.remark.isNotBlank()) {
                     Column(
                         modifier = Modifier
@@ -209,6 +237,14 @@ fun SessionDetailDialog(
                 }
             }
         }
+    }
+
+    viewerIndex?.let { index ->
+        PhotoViewerDialog(
+            photos = session.photos,
+            initialIndex = index,
+            onDismiss = { viewerIndex = null }
+        )
     }
 }
 

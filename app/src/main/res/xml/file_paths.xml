@@ -8,4 +8,8 @@
     <cache-path
         name="shared_images"
         path="shared_images/" />
+    <!-- 相机拍摄临时输出 -->
+    <cache-path
+        name="camera_shots"
+        path="camera_shots/" />
 </paths>

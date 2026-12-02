@@ -39,6 +39,7 @@ import me.neko.nzhelper.feature.ai.AiProviderListScreen
 import me.neko.nzhelper.feature.backup.BackupScreen
 import me.neko.nzhelper.feature.crash.CrashLogScreen
 import me.neko.nzhelper.feature.lock.GestureLockSetupScreen
+import me.neko.nzhelper.feature.memory.MemoryLibraryScreen
 import me.neko.nzhelper.feature.onboarding.OnboardingScreen
 import me.neko.nzhelper.feature.recovery.DbRecoveryScreen
 import me.neko.nzhelper.feature.recyclebin.RecycleBinScreen
@@ -228,6 +229,9 @@ class MainActivity : AppCompatActivity() {
                 }
                 composable("recycle_bin") {
                     RecycleBinScreen(onBack = { navController.popBackStack() })
+                }
+                composable("memory_library") {
+                    MemoryLibraryScreen(onBack = { navController.popBackStack() })
                 }
                 composable("recycle_bin_settings") {
                     RecycleBinSettingsScreen(

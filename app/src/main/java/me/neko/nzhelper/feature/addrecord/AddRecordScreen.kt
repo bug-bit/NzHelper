@@ -55,6 +55,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import me.neko.nzhelper.NzApplication
 import me.neko.nzhelper.core.achievement.AchievementRepository
 import me.neko.nzhelper.core.auto.AutoTagRules
 import me.neko.nzhelper.core.database.SessionRepository
@@ -66,6 +67,7 @@ import me.neko.nzhelper.core.model.SessionMode
 import me.neko.nzhelper.core.model.allTagIds
 import me.neko.nzhelper.core.model.toSession
 import me.neko.nzhelper.core.service.TimerService
+import me.neko.nzhelper.core.util.SessionPhotoManager
 import me.neko.nzhelper.feature.addrecord.components.BasicInfoPage
 import me.neko.nzhelper.feature.addrecord.components.PartnerLocationPage
 import me.neko.nzhelper.feature.addrecord.components.PartnerPage
@@ -178,6 +180,7 @@ private fun initialFormState(
             toys = editSession.toys.toSet(),
             ejaculation = editSession.ejaculation,
             rating = editSession.rating,
+            photos = editSession.photos,
             durationHour = (editSession.duration / 3600).toString(),
             durationMinute = ((editSession.duration % 3600) / 60).toString(),
             durationSecond = (editSession.duration % 60).takeIf { it != 0 }?.toString() ?: "",
@@ -237,6 +240,13 @@ fun AddRecordScreen(
     fun cancel() {
         if (finished) return
         finished = true
+        val originalIds = editSession?.photos?.map { it.id }?.toSet() ?: emptySet()
+        val draftIds = formState.photos.map { it.id }.filter { it !in originalIds }
+        if (draftIds.isNotEmpty()) {
+            NzApplication.appScope.launch {
+                SessionPhotoManager.deleteUnreferencedPhotos(context, draftIds)
+            }
+        }
         if (flow == AddRecordFlow.TIMER) {
             context.startService(Intent(context, TimerService::class.java).apply {
                 action = TimerService.ACTION_START
@@ -282,7 +292,7 @@ fun AddRecordScreen(
                         categoryId = effectiveCategoryId,
                         tagIds = finalTags.first.toList()
                     )
-                )
+                ).copy(photos = formState.photos)
                 scope.launch {
                     val sessions = SessionRepository.loadSessions(context).toMutableList()
                     sessions.add(0, session)
@@ -316,7 +326,7 @@ fun AddRecordScreen(
                         categoryId = effectiveCategoryId,
                         tagIds = formState.tagIds.toList()
                     )
-                )
+                ).copy(photos = formState.photos)
                 scope.launch {
                     val sessions = SessionRepository.loadSessions(context).toMutableList()
                     sessions.add(0, session)
@@ -342,12 +352,15 @@ fun AddRecordScreen(
                 }
                 finished = true
                 val isPair = SessionMode.fromKey(formState.mode).isPair
+                val removedPhotoIds = original.photos.map { it.id }
+                    .filter { id -> formState.photos.none { it.id == id } }
                 val updated = withTagSnapshots(
                     original.copy(
                         timestamp = timestamp,
                         duration = duration,
                         remark = formState.remark,
                         rating = formState.rating,
+                        photos = formState.photos,
                         categoryId = effectiveCategoryId,
                         tagIds = formState.tagIds.toList(),
                         mode = formState.mode,
@@ -370,6 +383,9 @@ fun AddRecordScreen(
                     val index = sessions.indexOf(original)
                     if (index != -1) sessions[index] = updated else sessions.add(0, updated)
                     SessionRepository.saveSessions(context, sessions)
+                    if (removedPhotoIds.isNotEmpty()) {
+                        SessionPhotoManager.deleteUnreferencedPhotos(context, removedPhotoIds)
+                    }
                     AchievementRepository.checkForNewUnlocks(context, sessions)
                     onClose()
                 }
