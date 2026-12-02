@@ -258,6 +258,9 @@ fun MainScreen(
                         onClearPeriodFilter = { historyPeriodFilter = null },
                         onEditRecord = { session ->
                             openAddRecord(AddRecordFlow.EDIT, 0, session)
+                        },
+                        onOpenMemoryLibrary = {
+                            rootNavController.navigate("memory_library")
                         }
                     )
 

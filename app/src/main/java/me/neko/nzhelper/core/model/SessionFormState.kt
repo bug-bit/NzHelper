@@ -23,6 +23,7 @@ data class SessionFormState(
     val toys: Set<String> = emptySet(),
     val ejaculation: String = "",
     val rating: Float = 3f,
+    val photos: List<SessionPhoto> = emptyList(),
     val durationHour: String = "",
     val durationMinute: String = "",
     val durationSecond: String = "",

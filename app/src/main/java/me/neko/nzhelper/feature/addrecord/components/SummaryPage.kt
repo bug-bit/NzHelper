@@ -177,6 +177,13 @@ internal fun SummaryPage(
                 }
             }
         }
+        if (formState.photos.isNotEmpty()) {
+            item {
+                SettingsSection {
+                    SummaryRow("记忆", "${formState.photos.size} 张")
+                }
+            }
+        }
         if (formState.remark.isNotBlank()) {
             item {
                 SettingsSection {

@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -33,11 +34,13 @@ import androidx.compose.material.icons.outlined.Spa
 import androidx.compose.material.icons.outlined.Star
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -55,6 +58,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import me.neko.nzhelper.NzApplication
 import me.neko.nzhelper.core.achievement.AchievementRepository
 import me.neko.nzhelper.core.auto.AutoTagRules
 import me.neko.nzhelper.core.database.SessionRepository
@@ -66,6 +70,7 @@ import me.neko.nzhelper.core.model.SessionMode
 import me.neko.nzhelper.core.model.allTagIds
 import me.neko.nzhelper.core.model.toSession
 import me.neko.nzhelper.core.service.TimerService
+import me.neko.nzhelper.core.util.SessionPhotoManager
 import me.neko.nzhelper.feature.addrecord.components.BasicInfoPage
 import me.neko.nzhelper.feature.addrecord.components.PartnerLocationPage
 import me.neko.nzhelper.feature.addrecord.components.PartnerPage
@@ -178,6 +183,7 @@ private fun initialFormState(
             toys = editSession.toys.toSet(),
             ejaculation = editSession.ejaculation,
             rating = editSession.rating,
+            photos = editSession.photos,
             durationHour = (editSession.duration / 3600).toString(),
             durationMinute = ((editSession.duration % 3600) / 60).toString(),
             durationSecond = (editSession.duration % 60).takeIf { it != 0 }?.toString() ?: "",
@@ -220,6 +226,7 @@ fun AddRecordScreen(
         mutableStateOf(initialFormState(context, flow, editSession))
     }
     var finished by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
 
     val steps = buildSteps(formState)
     val pagerState = rememberPagerState(pageCount = { steps.size })
@@ -237,6 +244,13 @@ fun AddRecordScreen(
     fun cancel() {
         if (finished) return
         finished = true
+        val originalIds = editSession?.photos?.map { it.id }?.toSet() ?: emptySet()
+        val draftIds = formState.photos.map { it.id }.filter { it !in originalIds }
+        if (draftIds.isNotEmpty()) {
+            NzApplication.appScope.launch {
+                SessionPhotoManager.deleteUnreferencedPhotos(context, draftIds)
+            }
+        }
         if (flow == AddRecordFlow.TIMER) {
             context.startService(Intent(context, TimerService::class.java).apply {
                 action = TimerService.ACTION_START
@@ -269,6 +283,7 @@ fun AddRecordScreen(
         when (flow) {
             AddRecordFlow.TIMER -> {
                 finished = true
+                saving = true
                 val nowTime = LocalDateTime.now()
                 val finalTags = run {
                     val suggested = AutoTagRules.suggest(context, nowTime)
@@ -282,7 +297,7 @@ fun AddRecordScreen(
                         categoryId = effectiveCategoryId,
                         tagIds = finalTags.first.toList()
                     )
-                )
+                ).copy(photos = formState.photos)
                 scope.launch {
                     val sessions = SessionRepository.loadSessions(context).toMutableList()
                     sessions.add(0, session)
@@ -309,6 +324,7 @@ fun AddRecordScreen(
                     return
                 }
                 finished = true
+                saving = true
                 val session = withTagSnapshots(
                     formState.toSession(
                         timestamp = timestamp,
@@ -316,7 +332,7 @@ fun AddRecordScreen(
                         categoryId = effectiveCategoryId,
                         tagIds = formState.tagIds.toList()
                     )
-                )
+                ).copy(photos = formState.photos)
                 scope.launch {
                     val sessions = SessionRepository.loadSessions(context).toMutableList()
                     sessions.add(0, session)
@@ -341,13 +357,17 @@ fun AddRecordScreen(
                     return
                 }
                 finished = true
+                saving = true
                 val isPair = SessionMode.fromKey(formState.mode).isPair
+                val removedPhotoIds = original.photos.map { it.id }
+                    .filter { id -> formState.photos.none { it.id == id } }
                 val updated = withTagSnapshots(
                     original.copy(
                         timestamp = timestamp,
                         duration = duration,
                         remark = formState.remark,
                         rating = formState.rating,
+                        photos = formState.photos,
                         categoryId = effectiveCategoryId,
                         tagIds = formState.tagIds.toList(),
                         mode = formState.mode,
@@ -370,6 +390,9 @@ fun AddRecordScreen(
                     val index = sessions.indexOf(original)
                     if (index != -1) sessions[index] = updated else sessions.add(0, updated)
                     SessionRepository.saveSessions(context, sessions)
+                    if (removedPhotoIds.isNotEmpty()) {
+                        SessionPhotoManager.deleteUnreferencedPhotos(context, removedPhotoIds)
+                    }
                     AchievementRepository.checkForNewUnlocks(context, sessions)
                     onClose()
                 }
@@ -489,13 +512,15 @@ fun AddRecordScreen(
                             }
                         },
                         modifier = Modifier.weight(1f),
-                        shape = MaterialTheme.shapes.large
+                        shape = MaterialTheme.shapes.large,
+                        enabled = !saving
                     ) {
                         Text("上一步")
                     }
                 }
                 Button(
                     onClick = {
+                        if (saving) return@Button
                         if (isLastPage) {
                             save()
                         } else {
@@ -505,15 +530,26 @@ fun AddRecordScreen(
                         }
                     },
                     modifier = Modifier.weight(1f),
-                    shape = MaterialTheme.shapes.large
+                    shape = MaterialTheme.shapes.large,
+                    enabled = !saving
                 ) {
-                    Text(
-                        if (isLastPage) {
-                            if (flow == AddRecordFlow.EDIT) "保存修改" else "保存记录"
-                        } else {
-                            "下一步"
-                        }
-                    )
+                    if (saving) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = LocalContentColor.current
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("保存中…")
+                    } else {
+                        Text(
+                            if (isLastPage) {
+                                if (flow == AddRecordFlow.EDIT) "保存修改" else "保存记录"
+                            } else {
+                                "下一步"
+                            }
+                        )
+                    }
                 }
             }
         }

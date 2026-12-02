@@ -9,6 +9,7 @@ import me.neko.nzhelper.core.datastore.RecycleBinSettings
 import me.neko.nzhelper.core.datastore.TagSettings
 import me.neko.nzhelper.core.model.RecycleBinItem
 import me.neko.nzhelper.core.model.Session
+import me.neko.nzhelper.core.util.SessionPhotoManager
 
 object RecycleRepository {
 
@@ -104,16 +105,33 @@ object RecycleRepository {
             if (itemsToDelete.isEmpty()) return@withContext
             val keys = itemsToDelete.map { Mappers.sessionKey(it.session) }
             dao(context).deleteBySessionKeys(keys)
+            SessionPhotoManager.deleteUnreferencedPhotos(
+                context,
+                itemsToDelete.flatMap { item -> item.session.photos.map { it.id } }
+            )
         }
 
     suspend fun clearRecycleBin(context: Context) = withContext(Dispatchers.IO) {
+        val items = dao(context).getAll().map { Mappers.entityToItem(it, gson) }
         dao(context).deleteAll()
+        SessionPhotoManager.deleteUnreferencedPhotos(
+            context,
+            items.flatMap { item -> item.session.photos.map { it.id } }
+        )
     }
 
     suspend fun cleanExpiredRecycleBinItems(context: Context) = withContext(Dispatchers.IO) {
         if (!RecycleBinSettings.isAutoCleanEnabled(context)) return@withContext
         val retentionMillis = RecycleBinSettings.RETENTION_DAYS * 24 * 60 * 60 * 1000L
         val cutoff = System.currentTimeMillis() - retentionMillis
-        dao(context).deleteOlderThan(cutoff)
+        val expired = dao(context).getAll()
+            .map { Mappers.entityToItem(it, gson) }
+            .filter { it.deletedTimestamp < cutoff }
+        if (expired.isEmpty()) return@withContext
+        dao(context).deleteBySessionKeys(expired.map { Mappers.sessionKey(it.session) })
+        SessionPhotoManager.deleteUnreferencedPhotos(
+            context,
+            expired.flatMap { item -> item.session.photos.map { it.id } }
+        )
     }
 }

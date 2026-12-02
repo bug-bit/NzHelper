@@ -29,5 +29,6 @@ data class SessionEntity(
     val location: String,
     val watchedMovie: Boolean,
     val mood: String,
-    val props: String
+    val props: String,
+    val photosJson: String = "[]"
 )
