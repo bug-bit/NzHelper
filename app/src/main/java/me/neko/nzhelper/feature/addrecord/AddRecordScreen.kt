@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -33,11 +34,13 @@ import androidx.compose.material.icons.outlined.Spa
 import androidx.compose.material.icons.outlined.Star
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -223,6 +226,7 @@ fun AddRecordScreen(
         mutableStateOf(initialFormState(context, flow, editSession))
     }
     var finished by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
 
     val steps = buildSteps(formState)
     val pagerState = rememberPagerState(pageCount = { steps.size })
@@ -279,6 +283,7 @@ fun AddRecordScreen(
         when (flow) {
             AddRecordFlow.TIMER -> {
                 finished = true
+                saving = true
                 val nowTime = LocalDateTime.now()
                 val finalTags = run {
                     val suggested = AutoTagRules.suggest(context, nowTime)
@@ -319,6 +324,7 @@ fun AddRecordScreen(
                     return
                 }
                 finished = true
+                saving = true
                 val session = withTagSnapshots(
                     formState.toSession(
                         timestamp = timestamp,
@@ -351,6 +357,7 @@ fun AddRecordScreen(
                     return
                 }
                 finished = true
+                saving = true
                 val isPair = SessionMode.fromKey(formState.mode).isPair
                 val removedPhotoIds = original.photos.map { it.id }
                     .filter { id -> formState.photos.none { it.id == id } }
@@ -505,13 +512,15 @@ fun AddRecordScreen(
                             }
                         },
                         modifier = Modifier.weight(1f),
-                        shape = MaterialTheme.shapes.large
+                        shape = MaterialTheme.shapes.large,
+                        enabled = !saving
                     ) {
                         Text("上一步")
                     }
                 }
                 Button(
                     onClick = {
+                        if (saving) return@Button
                         if (isLastPage) {
                             save()
                         } else {
@@ -521,15 +530,26 @@ fun AddRecordScreen(
                         }
                     },
                     modifier = Modifier.weight(1f),
-                    shape = MaterialTheme.shapes.large
+                    shape = MaterialTheme.shapes.large,
+                    enabled = !saving
                 ) {
-                    Text(
-                        if (isLastPage) {
-                            if (flow == AddRecordFlow.EDIT) "保存修改" else "保存记录"
-                        } else {
-                            "下一步"
-                        }
-                    )
+                    if (saving) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = LocalContentColor.current
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text("保存中…")
+                    } else {
+                        Text(
+                            if (isLastPage) {
+                                if (flow == AddRecordFlow.EDIT) "保存修改" else "保存记录"
+                            } else {
+                                "下一步"
+                            }
+                        )
+                    }
                 }
             }
         }
