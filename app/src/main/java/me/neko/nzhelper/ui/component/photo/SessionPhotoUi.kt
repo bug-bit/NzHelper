@@ -39,6 +39,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AddPhotoAlternate
 import androidx.compose.material.icons.outlined.BrokenImage
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -86,6 +87,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.neko.nzhelper.core.model.SessionPhoto
 import me.neko.nzhelper.core.util.SessionPhotoManager
+import me.neko.nzhelper.ui.component.dialog.CustomAppAlertDialog
 
 private data class PhotoLoadState(
     val exists: Boolean = true,
@@ -314,18 +316,22 @@ fun PhotoStrip(
 fun PhotoViewerDialog(
     photos: List<SessionPhoto>,
     initialIndex: Int,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onDelete: ((SessionPhoto) -> Unit)? = null
 ) {
     if (photos.isEmpty()) return
     val startPage = initialIndex.coerceIn(0, photos.lastIndex)
     val pagerState = rememberPagerState(initialPage = startPage) { photos.size }
+    val currentPage = pagerState.currentPage.coerceIn(0, photos.lastIndex)
+    val currentPhoto = photos[currentPage]
+    var pendingDeletion by remember(photos) { mutableStateOf<SessionPhoto?>(null) }
     var zoomed by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val thumbListState = rememberLazyListState()
-    LaunchedEffect(pagerState.currentPage) {
+    LaunchedEffect(currentPage, currentPhoto.id) {
         zoomed = false
         if (photos.size > 1) {
-            thumbListState.animateScrollToItem(pagerState.currentPage)
+            thumbListState.animateScrollToItem(currentPage)
         }
     }
     Dialog(
@@ -336,6 +342,7 @@ fun PhotoViewerDialog(
             Box(modifier = Modifier.fillMaxSize()) {
                 HorizontalPager(
                     state = pagerState,
+                    key = { index -> photos[index].id },
                     modifier = Modifier.fillMaxSize(),
                     userScrollEnabled = !zoomed
                 ) { page ->
@@ -378,7 +385,7 @@ fun PhotoViewerDialog(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 itemsIndexed(photos, key = { _, photo -> photo.id }) { index, photo ->
-                                    val active = index == pagerState.currentPage
+                                    val active = index == currentPage
                                     Box(
                                         modifier = Modifier
                                             .size(36.dp)
@@ -419,14 +426,43 @@ fun PhotoViewerDialog(
                             shape = CircleShape
                         ) {
                             Text(
-                                text = "${pagerState.currentPage + 1}/${photos.size}",
+                                text = "${currentPage + 1}/${photos.size}",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                             )
                         }
+                        if (onDelete != null) {
+                            IconButton(
+                                onClick = { pendingDeletion = currentPhoto },
+                                enabled = !pagerState.isScrollInProgress
+                            ) {
+                                Icon(
+                                    Icons.Outlined.DeleteOutline,
+                                    contentDescription = "删除当前照片",
+                                    tint = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
                     }
                 }
+            }
+        }
+        if (onDelete != null) {
+            pendingDeletion?.let { photo ->
+                CustomAppAlertDialog(
+                    onDismissRequest = { pendingDeletion = null },
+                    iconVector = Icons.Outlined.DeleteOutline,
+                    title = "删除这张照片？",
+                    message = "删除后无法恢复。",
+                    confirmText = "删除",
+                    confirmIcon = Icons.Outlined.DeleteOutline,
+                    dismissText = "取消",
+                    onConfirm = {
+                        if (photos.size == 1) onDismiss()
+                        onDelete(photo)
+                    }
+                )
             }
         }
     }

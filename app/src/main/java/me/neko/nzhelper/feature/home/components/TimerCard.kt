@@ -31,6 +31,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.PhotoCamera
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -41,6 +43,8 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -61,6 +65,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import me.neko.nzhelper.core.util.SessionPhotoManager
 import me.neko.nzhelper.core.util.formatTime
 import me.neko.nzhelper.feature.statistics.model.LatestSessionInfo
 import me.neko.nzhelper.ui.component.setting.TrailingArrowIcon
@@ -73,6 +78,10 @@ fun TimerCard(
     onToggleRun: () -> Unit,
     onStop: () -> Unit,
     onReset: () -> Unit,
+    photoCount: Int,
+    photoBusy: Boolean,
+    onTakePhoto: (() -> Unit)?,
+    onViewPhotos: () -> Unit,
     modifier: Modifier = Modifier,
     latestInfo: LatestSessionInfo? = null,
     isLoading: Boolean = false,
@@ -142,6 +151,7 @@ fun TimerCard(
 
             TimerActionGroup(
                 isRunning = isRunning,
+                photoBusy = photoBusy,
                 onToggleRun = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     onToggleRun()
@@ -152,6 +162,48 @@ fun TimerCard(
                 },
                 onReset = onReset
             )
+
+            if (photoCount > 0 || ((isRunning || isPaused) && onTakePhoto != null)) {
+                val limit = SessionPhotoManager.MAX_PHOTOS_PER_SESSION
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilledTonalButton(
+                        onClick = { onTakePhoto?.invoke() },
+                        enabled = onTakePhoto != null && !photoBusy && photoCount < limit,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        if (photoBusy) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        } else {
+                            Icon(Icons.Outlined.PhotoCamera, null, modifier = Modifier.size(20.dp))
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            when {
+                                photoBusy -> "正在处理照片…"
+                                photoCount >= limit -> "已拍满 $limit 张"
+                                else -> "拍照（$photoCount/$limit）"
+                            }
+                        )
+                    }
+                    if (photoCount > 0) {
+                        FilledTonalIconButton(
+                            onClick = onViewPhotos,
+                            enabled = !photoBusy
+                        ) {
+                            Icon(
+                                Icons.Outlined.PhotoLibrary,
+                                contentDescription = "查看和删除已拍照片",
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -384,6 +436,7 @@ private fun LastSessionRow(
 @Composable
 private fun TimerActionGroup(
     isRunning: Boolean,
+    photoBusy: Boolean,
     onToggleRun: () -> Unit,
     onStop: () -> Unit,
     onReset: () -> Unit,
@@ -419,6 +472,7 @@ private fun TimerActionGroup(
     ) {
         ToggleButton(
             checked = false,
+            enabled = !photoBusy,
             onCheckedChange = { onReset() },
             modifier = Modifier.height(actionHeight),
             shapes = ButtonGroupDefaults.connectedLeadingButtonShapes(
@@ -451,6 +505,7 @@ private fun TimerActionGroup(
         }
         ToggleButton(
             checked = false,
+            enabled = !photoBusy,
             onCheckedChange = { onStop() },
             modifier = Modifier.height(actionHeight),
             shapes = ButtonGroupDefaults.connectedTrailingButtonShapes(

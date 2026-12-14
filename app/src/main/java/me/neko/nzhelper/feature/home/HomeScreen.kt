@@ -7,6 +7,8 @@ import android.content.ServiceConnection
 import android.os.IBinder
 import android.provider.Settings
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -84,7 +86,10 @@ import me.neko.nzhelper.core.datastore.TimerSettings
 import me.neko.nzhelper.core.datastore.resolveTags
 import me.neko.nzhelper.core.model.Session
 import me.neko.nzhelper.core.model.SessionMode
+import me.neko.nzhelper.core.model.SessionPhoto
+import me.neko.nzhelper.core.service.TimerPhotoDraft
 import me.neko.nzhelper.core.service.TimerService
+import me.neko.nzhelper.core.util.SessionPhotoManager
 import me.neko.nzhelper.feature.addrecord.AddRecordFlow
 import me.neko.nzhelper.feature.home.components.analyzeHealthTip
 import me.neko.nzhelper.feature.home.components.ConfirmResetDialog
@@ -95,6 +100,7 @@ import me.neko.nzhelper.feature.home.components.TimerCard
 import me.neko.nzhelper.navigation.floatingBarContentBottomInset
 import me.neko.nzhelper.NzApplication
 import me.neko.nzhelper.ui.component.dialog.CustomAppAlertDialog
+import me.neko.nzhelper.ui.component.photo.PhotoViewerDialog
 
 @OptIn(
     ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class,
@@ -104,7 +110,7 @@ import me.neko.nzhelper.ui.component.dialog.CustomAppAlertDialog
 fun HomeScreen(
     isActive: Boolean = false,
     stopRequestId: Int = 0,
-    onOpenAddRecord: (AddRecordFlow, Int) -> Unit = { _, _ -> },
+    onOpenAddRecord: (AddRecordFlow, Int, List<SessionPhoto>) -> Unit = { _, _, _ -> },
     onOpenHistory: () -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -147,6 +153,26 @@ fun HomeScreen(
         ?: remember { mutableIntStateOf(0) }
     val isServiceRunning by timerService?.isRunning?.collectAsState(initial = false)
         ?: remember { mutableStateOf(false) }
+
+    val photoState by timerService?.photoState?.collectAsState()
+        ?: remember { mutableStateOf(TimerPhotoDraft.State()) }
+    var showPhotos by remember(timerService, isActive) { mutableStateOf(false) }
+    val hasCamera = remember(context) { SessionPhotoManager.hasCameraApp(context) }
+    val takePhoto: (() -> Unit)? = timerService?.takeIf { hasCamera }?.let { service ->
+        val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) {
+            service.finishPhotoCapture(it)
+        }
+        fun launchCamera() {
+            try {
+                val uri = service.preparePhotoCapture() ?: return
+                camera.launch(uri)
+            } catch (_: Exception) {
+                service.finishPhotoCapture(false)
+                Toast.makeText(context, "无法打开相机", Toast.LENGTH_SHORT).show()
+            }
+        }
+        ::launchCamera
+    }
 
     var showConfirmDialog by remember { mutableStateOf(false) }
     var showResetConfirmDialog by remember { mutableStateOf(false) }
@@ -328,6 +354,10 @@ fun HomeScreen(
                     TimerCard(
                         elapsedSeconds = elapsedSeconds,
                         isRunning = isServiceRunning,
+                        photoCount = photoState.photos.size,
+                        photoBusy = photoState.busy,
+                        onTakePhoto = takePhoto,
+                        onViewPhotos = { showPhotos = true },
                         latestInfo = latestInfo,
                         isLoading = isLoading,
                         floatingEnabled = floatingTimerEnabled,
@@ -367,7 +397,7 @@ fun HomeScreen(
                 }
                 item {
                     FilledTonalButton(
-                        onClick = { onOpenAddRecord(AddRecordFlow.MANUAL, 0) },
+                        onClick = { onOpenAddRecord(AddRecordFlow.MANUAL, 0, emptyList()) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(56.dp),
@@ -455,7 +485,16 @@ fun HomeScreen(
         )
     }
 
-    if (showConfirmDialog) {
+    if (showPhotos && isActive && photoState.photos.isNotEmpty()) {
+        PhotoViewerDialog(
+            photos = photoState.photos,
+            initialIndex = photoState.photos.lastIndex,
+            onDismiss = { showPhotos = false },
+            onDelete = { photo -> timerService?.removePhoto(photo.id) }
+        )
+    }
+
+    if (showConfirmDialog && !photoState.busy) {
         ConfirmStopDialog(
             onDismiss = { showConfirmDialog = false },
             onConfirm = {
@@ -463,13 +502,14 @@ fun HomeScreen(
                 context.startService(serviceIntent.apply {
                     action = TimerService.ACTION_PAUSE
                 })
-                onOpenAddRecord(AddRecordFlow.TIMER, elapsedSeconds)
+                onOpenAddRecord(AddRecordFlow.TIMER, elapsedSeconds, photoState.photos)
             }
         )
     }
 
     if (showResetConfirmDialog) {
         ConfirmResetDialog(
+            photoCount = photoState.photos.size,
             onDismiss = { showResetConfirmDialog = false },
             onConfirm = {
                 showResetConfirmDialog = false

@@ -67,6 +67,7 @@ import me.neko.nzhelper.core.datastore.TagSettings
 import me.neko.nzhelper.core.model.Session
 import me.neko.nzhelper.core.model.SessionFormState
 import me.neko.nzhelper.core.model.SessionMode
+import me.neko.nzhelper.core.model.SessionPhoto
 import me.neko.nzhelper.core.model.allTagIds
 import me.neko.nzhelper.core.model.toSession
 import me.neko.nzhelper.core.service.TimerService
@@ -161,7 +162,8 @@ private fun buildSteps(formState: SessionFormState): List<AddStep> =
 private fun initialFormState(
     context: Context,
     flow: AddRecordFlow,
-    editSession: Session?
+    editSession: Session?,
+    timerPhotos: List<SessionPhoto>
 ): SessionFormState {
     if (flow == AddRecordFlow.EDIT && editSession != null) {
         val ts = editSession.timestamp
@@ -199,6 +201,7 @@ private fun initialFormState(
     val suggested = AutoTagRules.suggest(context, now)
     return SessionFormState(
         mode = defaultMode.key,
+        photos = if (flow == AddRecordFlow.TIMER) timerPhotos else emptyList(),
         categoryId = TagSettings.defaultCategoryFor(context, defaultMode).id,
         tagIds = suggested,
         autoTagIds = suggested,
@@ -217,13 +220,14 @@ fun AddRecordScreen(
     flow: AddRecordFlow,
     elapsedSeconds: Int,
     editSession: Session?,
+    timerPhotos: List<SessionPhoto>,
     onClose: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var formState by remember {
-        mutableStateOf(initialFormState(context, flow, editSession))
+        mutableStateOf(initialFormState(context, flow, editSession, timerPhotos))
     }
     var finished by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
@@ -244,7 +248,9 @@ fun AddRecordScreen(
     fun cancel() {
         if (finished) return
         finished = true
-        val originalIds = editSession?.photos?.map { it.id }?.toSet() ?: emptySet()
+        // 返回计时页时保留计时中拍摄的照片，只清理填写详情时新增的照片。
+        val originalPhotos = if (flow == AddRecordFlow.TIMER) timerPhotos else editSession?.photos.orEmpty()
+        val originalIds = originalPhotos.map { it.id }.toSet()
         val draftIds = formState.photos.map { it.id }.filter { it !in originalIds }
         if (draftIds.isNotEmpty()) {
             NzApplication.appScope.launch {
@@ -305,6 +311,10 @@ fun AddRecordScreen(
                     AchievementRepository.checkForNewUnlocks(context, sessions)
                     context.startService(Intent(context, TimerService::class.java).apply {
                         action = TimerService.ACTION_STOP
+                        putStringArrayListExtra(
+                            TimerService.EXTRA_SAVED_PHOTO_IDS,
+                            ArrayList(session.photos.map { it.id })
+                        )
                     })
                     onClose()
                 }

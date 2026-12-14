@@ -60,6 +60,7 @@ fun ConfirmStopDialog(
 
 @Composable
 fun ConfirmResetDialog(
+    photoCount: Int,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit
 ) {
@@ -81,7 +82,11 @@ fun ConfirmResetDialog(
             )
         },
         text = {
-            Text("重置将清零当前时间，且无法恢复。", textAlign = TextAlign.Center)
+            Text(
+                if (photoCount > 0) "重置将清零当前时间，并删除本次拍摄的 $photoCount 张照片，且无法恢复。"
+                else "重置将清零当前时间，且无法恢复。",
+                textAlign = TextAlign.Center
+            )
         },
         confirmButton = {
             Button(

@@ -48,6 +48,7 @@ import me.neko.nzhelper.core.achievement.AchievementRepository
 import me.neko.nzhelper.core.database.ProfileSummaryRepository
 import me.neko.nzhelper.core.datastore.UpdateSettings
 import me.neko.nzhelper.core.model.Session
+import me.neko.nzhelper.core.model.SessionPhoto
 import me.neko.nzhelper.core.util.UpdateCheckManager
 import me.neko.nzhelper.feature.achievement.components.AchievementUnlockDialog
 import me.neko.nzhelper.feature.addrecord.AddRecordFlow
@@ -183,13 +184,19 @@ fun MainScreen(
         }
     }
 
-    fun openAddRecord(flow: AddRecordFlow, elapsedSeconds: Int, session: Session?) {
+    fun openAddRecord(
+        flow: AddRecordFlow,
+        elapsedSeconds: Int,
+        session: Session? = null,
+        timerPhotos: List<SessionPhoto> = emptyList()
+    ) {
         val editArg = session?.let {
             "&editSession=${Uri.encode(NzApplication.gson.toJson(it))}"
         } ?: ""
-        rootNavController.navigate(
-            "add_record?flow=${flow.key}&elapsed=$elapsedSeconds$editArg"
-        )
+        val photoArg = if (timerPhotos.isEmpty()) "" else {
+            "&timerPhotos=${Uri.encode(NzApplication.gson.toJson(timerPhotos))}"
+        }
+        rootNavController.navigate("add_record?flow=${flow.key}&elapsed=$elapsedSeconds$editArg$photoArg")
     }
 
     // ── UI ──
@@ -227,10 +234,10 @@ fun MainScreen(
 
                 when (BottomNavItem.items[page].route) {
                     BottomNavItem.Home.route -> HomeScreen(
-                        isActive = isCurrentPage,
+                        isActive = isCurrentPage && !isLocked,
                         stopRequestId = if (isLocked) 0 else stopRequestId,
-                        onOpenAddRecord = { flow, elapsed ->
-                            openAddRecord(flow, elapsed, null)
+                        onOpenAddRecord = { flow, elapsed, photos ->
+                            openAddRecord(flow, elapsed, timerPhotos = photos)
                         },
                         onOpenHistory = {
                             scope.launch {

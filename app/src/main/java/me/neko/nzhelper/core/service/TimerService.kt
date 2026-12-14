@@ -14,6 +14,7 @@ import android.graphics.Point
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
+import android.net.Uri
 import android.os.Binder
 import android.os.Build
 import android.os.Handler
@@ -30,6 +31,7 @@ import android.view.ViewConfiguration
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
+import android.widget.Toast
 import androidx.appcompat.widget.AppCompatTextView
 import androidx.core.app.NotificationCompat
 import androidx.core.graphics.toColorInt
@@ -45,9 +47,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import me.neko.nzhelper.MainActivity
+import me.neko.nzhelper.NzApplication
 import me.neko.nzhelper.R
 import me.neko.nzhelper.core.datastore.TimerSettings
 import me.neko.nzhelper.core.notification.NotificationUtil
+import me.neko.nzhelper.core.util.SessionPhotoManager
 import me.neko.nzhelper.core.util.formatTime
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -65,6 +69,34 @@ class TimerService : Service() {
 
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
+
+    private val photoDraft = TimerPhotoDraft { ids ->
+        val context = applicationContext
+        NzApplication.appScope.launch {
+            SessionPhotoManager.deleteUnreferencedPhotos(context, ids)
+        }
+    }
+    internal val photoState = photoDraft.state
+
+    internal fun removePhoto(id: String) = photoDraft.removePhoto(id)
+
+    internal fun preparePhotoCapture(): Uri? {
+        if (!sessionActive || !photoState.value.canCapture) return null
+        val (uri, file) = SessionPhotoManager.createCameraCapture(this)
+        return if (photoDraft.beginCapture(file)) uri else null
+    }
+
+    internal fun finishPhotoCapture(success: Boolean) {
+        serviceScope.launch {
+            photoDraft.finishCapture(success) { file ->
+                SessionPhotoManager.importFromFile(this@TimerService, file).also { photo ->
+                    if (photo == null) {
+                        Toast.makeText(this@TimerService, "图片导入失败", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+    }
 
     private var accumulatedSec: Int = 0
     private var baseTimeMs: Long = 0L
@@ -108,8 +140,8 @@ class TimerService : Service() {
         when (intent?.action) {
             ACTION_START -> startTimer()
             ACTION_PAUSE -> pauseTimer()
-            ACTION_STOP -> stopTimer()
-            ACTION_RESET -> resetTimer()
+            ACTION_STOP -> stopTimer(intent.getStringArrayListExtra(EXTRA_SAVED_PHOTO_IDS).orEmpty())
+            ACTION_RESET -> stopTimer(emptyList())
         }
         return START_STICKY
     }
@@ -151,20 +183,8 @@ class TimerService : Service() {
         updateFloatingWindow()
     }
 
-    private fun stopTimer() {
-        tickJob?.cancel()
-        sessionActive = false
-        _isRunning.value = false
-        accumulatedSec = 0
-        _elapsedSec.value = 0
-        baseTimeMs = 0L
-
-        removeFloatingWindow()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
-    }
-
-    private fun resetTimer() {
+    private fun stopTimer(savedPhotoIds: List<String>) {
+        photoDraft.clear(savedPhotoIds)
         tickJob?.cancel()
         sessionActive = false
         _isRunning.value = false
@@ -691,6 +711,7 @@ class TimerService : Service() {
         const val ACTION_PAUSE = "me.neko.nzhelper.ACTION_PAUSE"
         const val ACTION_STOP = "me.neko.nzhelper.ACTION_STOP"
         const val ACTION_RESET = "me.neko.nzhelper.ACTION_RESET"
+        const val EXTRA_SAVED_PHOTO_IDS = "me.neko.nzhelper.SAVED_PHOTO_IDS"
         const val NOTIF_ID = 1001
         private const val EDGE_MARGIN_DP = 8
         private const val DEFAULT_TOP_INSET_DP = 96
