@@ -51,11 +51,29 @@ import me.neko.nzhelper.NzApplication
 import me.neko.nzhelper.R
 import me.neko.nzhelper.core.datastore.TimerSettings
 import me.neko.nzhelper.core.notification.NotificationUtil
+import me.neko.nzhelper.core.util.SessionVideoManager
 import me.neko.nzhelper.core.util.SessionPhotoManager
 import me.neko.nzhelper.core.util.formatTime
+import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.time.Duration.Companion.milliseconds
+
+/** 暂停、继续和界面重建都沿用同一个 ID，结束或重置后旧相机结果失效。 */
+internal class TimerCaptureSession {
+    var id: String? = null
+        private set
+
+    fun start() {
+        if (id == null) id = UUID.randomUUID().toString()
+    }
+
+    fun end() {
+        id = null
+    }
+
+    fun accepts(capturedId: String?) = capturedId != null && capturedId == id
+}
 
 /**
  * 前台计时服务
@@ -70,7 +88,12 @@ class TimerService : Service() {
     private val _isRunning = MutableStateFlow(false)
     val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
-    private val photoDraft = TimerPhotoDraft { ids ->
+    private val photoDraft = TimerPhotoDraft(discardVideos = { ids ->
+        val context = applicationContext
+        NzApplication.appScope.launch {
+            SessionVideoManager.deleteUnreferencedVideos(context, ids)
+        }
+    }) { ids ->
         val context = applicationContext
         NzApplication.appScope.launch {
             SessionPhotoManager.deleteUnreferencedPhotos(context, ids)
@@ -78,10 +101,18 @@ class TimerService : Service() {
     }
     internal val photoState = photoDraft.state
 
+    internal val videoImportTask by lazy {
+        VideoImportTask(applicationContext, serviceScope) { video ->
+            sessionActive && photoDraft.addVideo(video)
+        }
+    }
+
+    internal fun removeVideo(id: String) = photoDraft.removeVideo(id)
+
     internal fun removePhoto(id: String) = photoDraft.removePhoto(id)
 
     internal fun preparePhotoCapture(): Uri? {
-        if (!sessionActive || !photoState.value.canCapture) return null
+        if (!sessionActive || videoImportTask.progress.value != null || !photoState.value.canCapture) return null
         val (uri, file) = SessionPhotoManager.createCameraCapture(this)
         return if (photoDraft.beginCapture(file)) uri else null
     }
@@ -116,7 +147,8 @@ class TimerService : Service() {
     private var lastFloatingWidth: Int = 0
     private var snapAnimator: ValueAnimator? = null
     private var dragging: Boolean = false
-    private var sessionActive: Boolean = false
+    internal val captureSession = TimerCaptureSession()
+    private val sessionActive get() = captureSession.id != null
     private var displayListener: DisplayManager.DisplayListener? = null
     private var configCallbacks: ComponentCallbacks? = null
 
@@ -140,7 +172,10 @@ class TimerService : Service() {
         when (intent?.action) {
             ACTION_START -> startTimer()
             ACTION_PAUSE -> pauseTimer()
-            ACTION_STOP -> stopTimer(intent.getStringArrayListExtra(EXTRA_SAVED_PHOTO_IDS).orEmpty())
+            ACTION_STOP -> stopTimer(
+                intent.getStringArrayListExtra(EXTRA_SAVED_PHOTO_IDS).orEmpty(),
+                intent.getStringArrayListExtra(EXTRA_SAVED_VIDEO_IDS).orEmpty()
+            )
             ACTION_RESET -> stopTimer(emptyList())
         }
         return START_STICKY
@@ -149,7 +184,7 @@ class TimerService : Service() {
     private fun startTimer() {
         if (_isRunning.value) return
 
-        sessionActive = true
+        captureSession.start()
         _isRunning.value = true
         baseTimeMs = SystemClock.elapsedRealtime()
 
@@ -183,10 +218,11 @@ class TimerService : Service() {
         updateFloatingWindow()
     }
 
-    private fun stopTimer(savedPhotoIds: List<String>) {
-        photoDraft.clear(savedPhotoIds)
+    private fun stopTimer(savedPhotoIds: List<String>, savedVideoIds: List<String> = emptyList()) {
+        videoImportTask.cancel()
+        photoDraft.clear(savedPhotoIds, savedVideoIds)
         tickJob?.cancel()
-        sessionActive = false
+        captureSession.end()
         _isRunning.value = false
         accumulatedSec = 0
         _elapsedSec.value = 0
@@ -696,6 +732,7 @@ class TimerService : Service() {
     }
 
     override fun onDestroy() {
+        captureSession.end()
         tickJob?.cancel()
         serviceScope.cancel()
         removeFloatingWindow()
@@ -711,6 +748,7 @@ class TimerService : Service() {
         const val ACTION_PAUSE = "me.neko.nzhelper.ACTION_PAUSE"
         const val ACTION_STOP = "me.neko.nzhelper.ACTION_STOP"
         const val ACTION_RESET = "me.neko.nzhelper.ACTION_RESET"
+        const val EXTRA_SAVED_VIDEO_IDS = "me.neko.nzhelper.SAVED_VIDEO_IDS"
         const val EXTRA_SAVED_PHOTO_IDS = "me.neko.nzhelper.SAVED_PHOTO_IDS"
         const val NOTIF_ID = 1001
         private const val EDGE_MARGIN_DP = 8

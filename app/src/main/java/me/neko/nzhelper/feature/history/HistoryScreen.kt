@@ -50,7 +50,6 @@ import me.neko.nzhelper.core.database.RecycleRepository
 import me.neko.nzhelper.core.database.SessionRepository
 import me.neko.nzhelper.core.datastore.TagSettings
 import me.neko.nzhelper.core.model.Session
-import me.neko.nzhelper.core.model.SessionPhoto
 import me.neko.nzhelper.core.util.SessionSearch
 import me.neko.nzhelper.feature.history.components.HistoryEmptyState
 import me.neko.nzhelper.feature.history.components.HistoryFilterSheet
@@ -66,7 +65,7 @@ import me.neko.nzhelper.feature.statistics.util.isWithinPeriod
 import me.neko.nzhelper.feature.statistics.util.periodStart
 import me.neko.nzhelper.navigation.floatingBarContentBottomInset
 import me.neko.nzhelper.ui.component.dialog.ConfirmDialog
-import me.neko.nzhelper.ui.component.photo.PhotoViewerDialog
+import me.neko.nzhelper.ui.component.photo.MediaViewerDialog
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -96,7 +95,7 @@ fun HistoryScreen(
     var selectedSession by remember { mutableStateOf<Session?>(null) }
     var isViewingDetails by remember { mutableStateOf(false) }
 
-    var previewPhotos by remember { mutableStateOf<List<SessionPhoto>?>(null) }
+    var previewSession by remember { mutableStateOf<Session?>(null) }
     var previewIndex by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(isActive) {
@@ -250,8 +249,8 @@ fun HistoryScreen(
                                         sessionToDelete = session
                                         showDeleteConfirmDialog = true
                                     },
-                                    onPhotoClick = { index ->
-                                        previewPhotos = session.photos
+                                    onMediaClick = { index ->
+                                        previewSession = session
                                         previewIndex = index
                                     }
                                 )
@@ -263,7 +262,7 @@ fun HistoryScreen(
         }
     }
 
-    if (isViewingDetails && selectedSession != null) {
+    if (isActive && isViewingDetails && selectedSession != null) {
         SessionDetailDialog(
             session = selectedSession!!,
             onDismiss = { isViewingDetails = false; selectedSession = null },
@@ -276,11 +275,12 @@ fun HistoryScreen(
         )
     }
 
-    previewPhotos?.let { photos ->
-        PhotoViewerDialog(
-            photos = photos,
+    previewSession?.takeIf { isActive }?.let { session ->
+        MediaViewerDialog(
+            photos = session.photos,
+            videos = session.videos,
             initialIndex = previewIndex,
-            onDismiss = { previewPhotos = null }
+            onDismiss = { previewSession = null }
         )
     }
 

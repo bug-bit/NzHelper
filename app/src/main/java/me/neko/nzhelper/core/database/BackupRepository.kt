@@ -1,32 +1,44 @@
 package me.neko.nzhelper.core.database
 
 import android.content.Context
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.util.Base64
-import android.util.Log
-import com.google.gson.JsonParser
+import androidx.room.withTransaction
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import me.neko.nzhelper.NzApplication
 import me.neko.nzhelper.core.database.entity.AiConfigEntity
 import me.neko.nzhelper.core.datastore.BackupSettings
+import me.neko.nzhelper.core.datastore.BackupSettings.VideoOption
 import me.neko.nzhelper.core.datastore.TagSettings
 import me.neko.nzhelper.core.model.BackupModules
+import me.neko.nzhelper.core.model.RecycleBinItem
 import me.neko.nzhelper.core.model.Session
 import me.neko.nzhelper.core.model.WebDavBackupPayload
 import me.neko.nzhelper.core.security.BackupCipher
 import me.neko.nzhelper.core.security.BackupPasswordUnavailableException
+import me.neko.nzhelper.core.security.MediaMatch
 import me.neko.nzhelper.core.security.PhotoCipher
+import me.neko.nzhelper.core.security.VideoCipher
 import me.neko.nzhelper.core.util.PhotoDebugLog
 import me.neko.nzhelper.core.util.SafFolder
 import me.neko.nzhelper.core.util.SessionPhotoManager
 import me.neko.nzhelper.core.webdav.WebDavSettings
-import me.neko.nzhelper.core.worker.PhotoSyncWorker
+import me.neko.nzhelper.core.worker.WebDavBackupWorker
+import me.neko.nzhelper.core.worker.WebDavMediaWorker
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import org.xmlpull.v1.XmlPullParser
+import java.io.IOException
 import java.text.SimpleDateFormat
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
@@ -46,11 +58,18 @@ object BackupRepository {
     private const val PHOTO_DIR_NAME = "image"
     private const val PHOTO_FILE_EXT = ".nzimg"
     private const val META_FILE_EXT = ".meta"
-    private const val PHOTO_REGISTRY_PREFS = "webdav_photo_registry"
-    private const val PHOTO_CLEANUP_TIME_KEY = "last_photo_cleanup"
-    private const val PHOTO_CLEANUP_INTERVAL = 24 * 60 * 60 * 1000L
+    private const val CLEANUP_INTERVAL = 24 * 60 * 60 * 1000L
 
     enum class BackupType { AUTO, MANUAL }
+
+    data class UploadResult(
+        val success: Boolean,
+        val message: String,
+        val retryable: Boolean = false,
+        val waitForUnmetered: Boolean = false
+    )
+
+    private class MeteredNetwork : Exception()
 
     data class WebDavBackupFile(
         val fileName: String,
@@ -61,6 +80,31 @@ object BackupRepository {
     )
 
     private val gson = NzApplication.gson
+    private val backupLock = Mutex()
+    private val maintenanceLock = Mutex()
+    private val progress = MutableStateFlow<String?>(null)
+    val mediaProgress = progress.asStateFlow()
+
+    private class DestinationChanged : Exception()
+    private class SettingsChanged : Exception()
+
+    private suspend fun remote(
+        expectedEndpoint: String? = null, policy: () -> Unit = {}
+    ): WebDavRemote {
+        val target = WebDavSettings.configuration.value
+        val endpoint = WebDavSettings.endpoint(target)
+        val job = currentCoroutineContext()
+        if (target.url.isBlank() || target.username.isBlank() ||
+            (expectedEndpoint != null && endpoint != expectedEndpoint)
+        ) throw DestinationChanged()
+        return WebDavRemote(okHttpClient, target) {
+            job.ensureActive()
+            if (target !== WebDavSettings.configuration.value &&
+                WebDavSettings.endpoint(WebDavSettings.configuration.value) != endpoint
+            ) throw DestinationChanged()
+            policy()
+        }.also { it.guard() }
+    }
 
     /** 全局复用的 OkHttpClient 单例，避免每次请求创建新实例 */
     private val okHttpClient: OkHttpClient by lazy {
@@ -69,33 +113,6 @@ object BackupRepository {
             .readTimeout(READ_TIMEOUT, TimeUnit.MILLISECONDS)
             .writeTimeout(READ_TIMEOUT, TimeUnit.MILLISECONDS)
             .build()
-    }
-
-    private fun buildAuthHeader(context: Context): String? {
-        val user = WebDavSettings.getUsername(context)
-        val pass = WebDavSettings.getPassword(context)
-        if (user.isBlank()) return null
-        val credentials = "$user:$pass"
-        return "Basic " + Base64.encodeToString(
-            credentials.toByteArray(),
-            Base64.NO_WRAP
-        )
-    }
-
-    private fun encodeWebDavPath(path: String): String {
-        if (path.isBlank()) return ""
-        val normalized = if (path.startsWith("/")) path else "/$path"
-        return normalized.split("/").filter { it.isNotBlank() }.joinToString("/") { segment ->
-            java.net.URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
-        }.let { if (it.isBlank()) "" else "/$it" }
-    }
-
-    private fun buildFullUrl(context: Context, fileName: String): String {
-        val baseUrl = WebDavSettings.getUrl(context).trimEnd('/')
-        val remotePath = WebDavSettings.getRemotePath(context).trimEnd('/')
-        val encodedPath = encodeWebDavPath(remotePath)
-        val finalFileName = if (fileName.startsWith("/")) fileName else "/$fileName"
-        return "$baseUrl$encodedPath$finalFileName"
     }
 
     private fun backupFileName(type: BackupType, timeMillis: Long): String {
@@ -116,119 +133,86 @@ object BackupRepository {
         return type to timestamp
     }
 
-    private fun deleteRemoteFile(url: String, auth: String): Boolean {
-        val request = Request.Builder()
-            .url(url)
-            .delete()
-            .header("Authorization", auth)
-            .build()
-        return try {
-            okHttpClient.newCall(request).execute().use { it.isSuccessful || it.code == 404 }
-        } catch (e: Exception) {
-            e.printStackTrace()
-            false
-        }
-    }
-
-    private fun ensureRemoteDirectory(context: Context): Boolean =
-        ensureRemotePath(context, emptyList())
-
-    private fun ensureRemotePath(context: Context, extraSegments: List<String>): Boolean {
-        val baseUrl = WebDavSettings.getUrl(context).trimEnd('/')
-        val remotePath = WebDavSettings.getRemotePath(context).trim().trimEnd('/')
-        val auth = buildAuthHeader(context) ?: return false
-        val client = okHttpClient
-
-        val segments = remotePath.split("/").filter { it.isNotBlank() } + extraSegments
-        if (segments.isEmpty()) return true
-        var currentUrl = baseUrl
-
-        for (segment in segments) {
-            val encodedSegment = java.net.URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
-            currentUrl = "$currentUrl/$encodedSegment"
-
-            val mkcolRequest = Request.Builder()
-                .url(currentUrl)
-                .method("MKCOL", null)
-                .header("Authorization", auth)
-                .build()
-
-            try {
-                client.newCall(mkcolRequest).execute().use { resp ->
-                    if (!(resp.code == 201 || resp.code == 405 || resp.code == 301)) {
-                        return false
-                    }
-                }
-            } catch (e: Exception) {
-                e.printStackTrace()
-                return false
-            }
-        }
-        return true
-    }
-
-    private fun tryPut(
-        url: String,
-        auth: String,
-        bytes: ByteArray,
-        mediaType: okhttp3.MediaType?
-    ): Int {
-        val body = bytes.toRequestBody(mediaType)
-        val request = Request.Builder()
-            .url(url)
-            .put(body)
-            .header("Authorization", auth)
-            .header("Content-Type", "application/octet-stream")
-            .build()
-
-        return okHttpClient.newCall(request).execute().use { it.code }
-    }
-
     suspend fun exportNzBytes(
         context: Context,
         modules: BackupModules = BackupModules.ALL
     ): ByteArray = withContext(Dispatchers.IO) {
+        require(!modules.videos) { "视频需要使用文件夹备份" }
+        encodePayload(context, snapshot(context, modules))
+    }
+
+    private fun encodePayload(context: Context, payload: WebDavBackupPayload) =
+        BackupCipher.encrypt(context, gson.toJson(payload).toByteArray(Charsets.UTF_8))
+
+    // A record can move between tables while we back up. Read both sets together and
+    // release the transaction before mapping JSON, accessing settings or doing network IO.
+    private suspend fun readRecords(context: Context, modules: BackupModules): Pair<List<Session>, List<RecycleBinItem>> {
+        if (!modules.sessions && !modules.recycleBin) return emptyList<Session>() to emptyList()
+        if (modules.sessions) TagSettings.ensureDefaults(context)
+        val db = AppDatabase.get(context)
+        val (records, bin) = db.withTransaction {
+            val records = if (modules.sessions) db.sessionDao().getAll() else emptyList()
+            val bin = if (modules.recycleBin) db.recycleBinDao().getAll() else emptyList()
+            records to bin
+        }
+        return records.map { Mappers.entityToSession(it, gson) } to bin.map {
+            val item = Mappers.entityToItem(it, gson)
+            item.copy(session = TagSettings.migrateLegacySession(context, item.session))
+        }
+    }
+
+    private suspend fun snapshot(context: Context, modules: BackupModules): WebDavBackupPayload {
+        fun Session.selectedMedia() = copy(
+            photos = if (modules.images) photos else emptyList(),
+            videos = if (modules.videos) videos else emptyList()
+        )
         val aiConfigMap = if (modules.aiConfig) {
             val db = AppDatabase.get(context)
             val entries = db.aiConfigDao().getAll()
             entries.associate { it.key to it.value }
         } else emptyMap()
 
-        val payload = WebDavBackupPayload(
-            version = 4,
+        val (records, bin) = readRecords(context, modules)
+        return WebDavBackupPayload(
             exportedAt = System.currentTimeMillis(),
-            sessions = if (modules.sessions) {
-                val all = SessionRepository.loadSessions(context)
-                if (modules.images) all else all.map { it.copy(photos = emptyList()) }
-            } else emptyList(),
-            recycleBin = if (modules.recycleBin) {
-                val all = RecycleRepository.loadRecycleBin(context)
-                if (modules.images) all else all.map {
-                    it.copy(session = it.session.copy(photos = emptyList()))
-                }
-            } else emptyList(),
+            sessions = records.map { it.selectedMedia() },
+            recycleBin = bin.map { it.copy(session = it.session.selectedMedia()) },
             categories = if (modules.taxonomy) TagSettings.getCategories(context) else emptyList(),
             tagGroups = if (modules.taxonomy) TagSettings.getGroups(context) else emptyList(),
             tags = if (modules.taxonomy) TagSettings.getTags(context) else emptyList(),
             archivedTags = if (modules.taxonomy) TagSettings.getArchivedTags(context) else emptyList(),
             aiConfig = aiConfigMap,
-            imageKey = if (modules.images) PhotoCipher.getImageKeyBase64(context) else null
+            imageKey = if (modules.images) PhotoCipher.getImageKeyBase64(context) else null,
+            videoKey = if (modules.videos) VideoCipher.localKey(context) else null
         )
-        val json = gson.toJson(payload)
-        BackupCipher.encrypt(context, json.toByteArray(Charsets.UTF_8))
     }
+
+    private fun WebDavBackupPayload.mediaSessions() =
+        sessions.orEmpty() + recycleBin.orEmpty().map { it.session }
+
+    private fun WebDavBackupPayload.videoBackup(context: Context) =
+        VideoBackup(context, checkNotNull(videoKey), mediaSessions())
 
     private suspend fun applyPayload(
         context: Context,
         payload: WebDavBackupPayload,
         modules: BackupModules
     ): Pair<Int, Int> {
+        // Preserve local changes while allowing a later restore to fill in omitted videos.
+        fun withMedia(current: Session, incoming: Session?): Session {
+            val merged = VideoTransfer.merge(current, incoming, modules.videos)
+            return if (modules.images && merged.photos.isEmpty() && incoming != null && incoming.photos.isNotEmpty()) {
+                merged.copy(photos = incoming.photos)
+            } else merged
+        }
         var addedSessions = 0
         var addedRecycle = 0
 
         if (modules.sessions) {
             val currentSessions = SessionRepository.loadSessions(context)
-            val mergedSessions = (currentSessions + payload.sessions.orEmpty())
+            val incoming = payload.sessions.orEmpty().associateBy(Mappers::sessionKey)
+            val existing = currentSessions.map { withMedia(it, incoming[Mappers.sessionKey(it)]) }
+            val mergedSessions = (existing + incoming.values)
                 .distinctBy { Mappers.sessionKey(it) }
                 .map { TagSettings.migrateLegacySession(context, it) }
             SessionRepository.saveSessions(context, mergedSessions, triggerAutoBackup = false)
@@ -237,8 +221,13 @@ object BackupRepository {
 
         if (modules.recycleBin) {
             val currentRecycle = RecycleRepository.loadRecycleBin(context)
-            val mergedRecycle = (currentRecycle + payload.recycleBin.orEmpty())
-                .distinctBy { Mappers.sessionKey(it.session) }
+            fun recycleKey(item: RecycleBinItem) = Mappers.sessionKey(item.session) to item.deletedTimestamp
+            val incoming = payload.recycleBin.orEmpty().associateBy(::recycleKey)
+            val existing = currentRecycle.map {
+                it.copy(session = withMedia(it.session, incoming[recycleKey(it)]?.session))
+            }
+            val mergedRecycle = (existing + incoming.values)
+                .distinctBy(::recycleKey)
                 .map { it.copy(session = TagSettings.migrateLegacySession(context, it.session)) }
             RecycleRepository.saveRecycleBin(context, mergedRecycle)
             addedRecycle = mergedRecycle.size - currentRecycle.size
@@ -266,7 +255,10 @@ object BackupRepository {
 
     data class BackupPreview(
         val payload: WebDavBackupPayload,
-        val legacySessionsOnly: Boolean = false
+        val legacySessionsOnly: Boolean = false,
+        val sourceFile: String? = null,
+        val sourceDigest: String? = null,
+        val sourceEndpoint: String? = null
     ) {
         val sessionCount: Int get() = payload.sessions.orEmpty().size
         val recycleCount: Int get() = payload.recycleBin.orEmpty().size
@@ -275,9 +267,12 @@ object BackupRepository {
                     payload.tagGroups.orEmpty().size +
                     payload.tags.orEmpty().size
         val aiConfigCount: Int get() = payload.aiConfig?.size ?: 0
+        val videoCount: Int
+            get() = payload.sessions.orEmpty().sumOf { it.videos.orEmpty().size } +
+                    payload.recycleBin.orEmpty().sumOf { it.session.videos.orEmpty().size }
         val imageCount: Int
-            get() = payload.sessions.orEmpty().sumOf { it.photos.size } +
-                    payload.recycleBin.orEmpty().sumOf { it.session.photos.size }
+            get() = payload.sessions.orEmpty().sumOf { it.photos.orEmpty().size } +
+                    payload.recycleBin.orEmpty().sumOf { it.session.photos.orEmpty().size }
     }
 
     suspend fun previewNzBytes(
@@ -366,19 +361,111 @@ object BackupRepository {
     suspend fun applyPreview(
         context: Context,
         preview: BackupPreview,
-        modules: BackupModules
+        modules: BackupModules,
+        folderUri: Uri? = null,
+        fromWebDav: Boolean = false,
+        expectedEndpoint: String? = preview.sourceEndpoint
     ): Pair<Boolean, String> = withContext(Dispatchers.IO) {
-        val effective = if (preview.legacySessionsOnly) {
-            BackupModules(
-                sessions = modules.sessions,
-                recycleBin = false,
-                taxonomy = false,
-                aiConfig = false,
-                images = false
-            )
-        } else {
-            modules
+        backupLock.withLock {
+            try {
+                val effective = if (preview.legacySessionsOnly) {
+                    BackupModules(modules.sessions, false, false, false, false, false)
+                } else modules
+                // Gson can leave non-null Kotlin fields null in pre-v5 payloads. Populate
+                // defaults before using Session.copy(), including for old single-file backups.
+                fun Session.selected(): Session {
+                    val normalized = TagSettings.migrateLegacySession(context, this)
+                    return normalized.copy(
+                        videos = if (effective.videos) normalized.videos else emptyList(),
+                        photos = if (effective.images || !fromWebDav) normalized.photos else emptyList()
+                    )
+                }
+                val data = preview.payload.copy(
+                    sessions = if (effective.sessions) {
+                        preview.payload.sessions.orEmpty().map { it.selected() }
+                    } else emptyList(),
+                    recycleBin = if (effective.recycleBin) {
+                        preview.payload.recycleBin.orEmpty().map { it.copy(session = it.session.selected()) }
+                    } else emptyList()
+                )
+                val selected = preview.copy(payload = data)
+                if (fromWebDav) {
+                    val remote = remote(expectedEndpoint)
+                    return@withLock restoreCloudMedia(context, remote, selected, effective)
+                }
+                if (selected.videoCount == 0) return@withLock applySelected(context, selected, effective)
+                val videos = data.videoBackup(context)
+                val folder = SafFolder(context, checkNotNull(folderUri))
+                val root = checkNotNull(folder.findChild(folder.rootDocId(), "video"))
+                var message = ""
+                videos.restore(open = { entry ->
+                    val record = checkNotNull(folder.findChild(root.docId, entry.record))
+                    val file = checkNotNull(folder.findChild(record.docId, "${entry.video.id}.nzvid"))
+                    folder.openInput(file)
+                }) {
+                    message = applySelected(context, selected, effective).second
+                }
+                true to "$message，视频已恢复"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                false to "恢复失败，请检查备份目标、媒体文件、备份密钥和可用空间"
+            }
         }
+    }
+
+    // Download from the selected snapshot with its original keys. Do not write references
+    // to the database until all selected files have passed authentication.
+    private suspend fun restoreCloudMedia(
+        context: Context, remote: WebDavRemote, preview: BackupPreview, modules: BackupModules
+    ): Pair<Boolean, String> {
+        val all = WebDavMedia.entries(preview.payload)
+        val registry = MediaUploadRegistry(context, remote.target)
+        val createdPhotos = VideoRestore()
+        val createdVideos = VideoRestore()
+        try {
+            for (item in all) {
+                remote.guard()
+                val target = item.file(context)
+                try {
+                    remote.open(item.path).use { input ->
+                        if (target.exists()) {
+                            val match = item.compare(input, target)
+                            if (match == MediaMatch.CONFLICT) registry.markConflict(item.path)
+                            check(match == MediaMatch.MATCH && item.readable(target))
+                        } else {
+                            val batch = if (item.photo) createdPhotos else createdVideos
+                            batch.restore(target) { item.decrypt(input, it) }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    registry.invalidate(item.path)
+                    throw e
+                }
+            }
+            remote.guard()
+            if (all.any { !it.photo }) VideoCipher.localKey(context, checkNotNull(preview.payload.videoKey))
+            return applySelected(context, preview, modules)
+        } finally {
+            try {
+                createdVideos.finish { localMediaSessions(context).flatMap { s -> s.videos.map { it.id } }.toSet() }
+            } finally {
+                createdPhotos.finish { localMediaSessions(context).flatMap { s -> s.photos.map { it.id } }.toSet() }
+                if (all.any { it.photo }) SessionPhotoManager.notifyPhotosChanged()
+            }
+        }
+    }
+
+    private suspend fun localMediaSessions(context: Context): List<Session> {
+        val (records, bin) = readRecords(context, BackupModules.ALL)
+        return records + bin.map { it.session }
+    }
+
+    private suspend fun applySelected(
+        context: Context, preview: BackupPreview, effective: BackupModules
+    ): Pair<Boolean, String> {
         if (effective.images) {
             PhotoCipher.adoptImageKeyIfAbsent(context, preview.payload.imageKey)
         }
@@ -393,274 +480,162 @@ object BackupRepository {
         if (effective.sessions) parts += "记录 +$addedS"
         if (effective.recycleBin) parts += "回收站 +$addedR"
         if (effective.taxonomy) parts += "标签体系已合并"
-        true to if (parts.isEmpty()) "未选择任何模块" else "恢复成功：${parts.joinToString("，")}"
+        return true to if (parts.isEmpty()) "未选择任何模块" else "恢复成功：${parts.joinToString("，")}"
     }
 
     suspend fun backupToWebDav(
         context: Context,
         modules: BackupModules = BackupModules.ALL,
-        type: BackupType = BackupType.MANUAL
-    ): Pair<Boolean, String> =
-        withContext(Dispatchers.IO) {
-            if (!WebDavSettings.isConfigured(context)) {
-                return@withContext false to "未配置 WebDAV 服务器"
+        type: BackupType = BackupType.MANUAL,
+        expectedEndpoint: String? = WebDavSettings.endpoint(context)
+    ): UploadResult = withContext(Dispatchers.IO) {
+        if (!WebDavSettings.isConfigured(context)) return@withContext UploadResult(false, "未配置 WebDAV 服务器")
+        var confirmed = 0
+        var total = 0
+        fun failure(message: String, retryable: Boolean = false): UploadResult {
+            val detail = when {
+                confirmed == 0 -> ""
+                confirmed < total -> "。本次已确认 $confirmed 个媒体，还有 ${total - confirmed} 个待确认"
+                else -> "。本次 $confirmed 个媒体均已确认，备份尚未发布"
             }
-            try {
-                val backupName = backupFileName(type, System.currentTimeMillis())
-                PhotoDebugLog.log(context, "backup start: type=$type modules=$modules name=$backupName")
-                val imageSessions = if (modules.images) {
-                    buildList {
-                        if (modules.sessions) addAll(SessionRepository.loadSessions(context))
-                        if (modules.recycleBin) {
-                            addAll(RecycleRepository.loadRecycleBin(context).map { it.session })
-                        }
-                    }.distinctBy { safeRecordKey(it) }
-                } else emptyList()
-
-                if (modules.images) {
-                    uploadPhotosToWebDav(context, imageSessions)
-                    uploadBackupMeta(context, backupName, imageSessions)
-                }
-
-                val data = exportNzBytes(context, modules)
-                val mediaType = "application/octet-stream".toMediaTypeOrNull()
-
-                val url = buildFullUrl(context, backupName)
-                val auth = buildAuthHeader(context)
-                    ?: return@withContext false to "未配置 WebDAV 服务器"
-
-                var respCode = tryPut(url, auth, data, mediaType)
-
-                if (respCode == 409) {
-                    if (ensureRemoteDirectory(context)) {
-                        deleteRemoteFile(url, auth)
-                        respCode = tryPut(url, auth, data, mediaType)
-                    } else {
-                        return@withContext false to "无法创建远程目录"
-                    }
-                }
-
-                if (respCode in 200..299) {
-                    val currentTime = System.currentTimeMillis()
-                    WebDavSettings.setLastBackupTime(context, currentTime)
-                    pruneOldBackups(context, type)
-
-                    if (modules.images) {
-                        maybeCleanupOrphanPhotos(context, type)
-                    }
-
-                    val timeStr = SimpleDateFormat(
-                        "yyyy-MM-dd HH:mm:ss", Locale.getDefault()
-                    ).format(Date(currentTime))
-                    true to "备份成功 ($timeStr)"
-                } else {
-                    false to "备份失败: HTTP $respCode"
-                }
-            } catch (e: Exception) {
-                e.printStackTrace()
-                false to "备份失败: ${e.message ?: "未知错误"}"
-            }
+            return UploadResult(false, message + detail, retryable)
         }
+        try {
+            backupLock.withLock {
+                val started = System.currentTimeMillis()
+                val payload = snapshot(context, modules)
+                val all = WebDavMedia.entries(payload)
+                val hasVideos = all.any { !it.photo }
+                val remote = remote(expectedEndpoint) {
+                    if (type == BackupType.AUTO) {
+                        if (!WebDavSettings.isAutoBackupEnabled(context) ||
+                            (hasVideos && !BackupSettings.videoOption(context, VideoOption.AUTO))
+                        ) throw SettingsChanged()
+                        if (hasVideos) checkVideoNetwork(context)
+                    }
+                }
+                val registry = MediaUploadRegistry(context, remote.target)
+                val data = encodePayload(context, payload)
+                val sync = MediaSync(remote, registry) { it.file(context) }
+                try {
+                    sync.publish(all, BackupSettings.videoOption(context, VideoOption.DEDUPLICATE),
+                        backupFileName(type, started), data, encodeManifest = { manifest ->
+                            val key = payload.imageKey ?: PhotoCipher.getImageKeyBase64(context)
+                            PhotoCipher.encryptWithKey(Base64.decode(key, Base64.NO_WRAP), gson.toJson(manifest).toByteArray())
+                        }
+                    ) { done, pending ->
+                        confirmed = done
+                        total = pending
+                        progress.value = if (done < pending) "正在确认图片和视频 $done/$pending" else "正在发布备份"
+                    }
+                } finally {
+                    progress.value = null
+                }
+
+                // Only the final .nz PUT publishes the snapshot. Maintenance never retries it.
+                val completed = System.currentTimeMillis()
+                try {
+                    WebDavSettings.setLastBackupTime(context, remote.target, completed)
+                    if (modules == BackupModules.ALL.copy(videos = true)) {
+                        WebDavBackupWorker.cancelCoveredRetry(context, type, started, remote.endpoint)
+                    }
+                    WebDavMediaWorker.maintain(context, remote.endpoint, type == BackupType.MANUAL,
+                        modules.images || modules.videos)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    return@withLock UploadResult(true, "备份已上传，未能更新时间或安排后台清理")
+                }
+                val timeStr = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault()).format(Date(completed))
+                UploadResult(true, "备份成功 ($timeStr)")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: MeteredNetwork) {
+            UploadResult(false, "等待非计费网络后自动备份", waitForUnmetered = true)
+        } catch (_: DestinationChanged) {
+            failure("WebDAV 目标已更改，本次备份已停止")
+        } catch (_: SettingsChanged) {
+            failure("自动备份设置已更改，本次备份已停止")
+        } catch (e: MediaRegistryException) {
+            failure(checkNotNull(e.message), retryable = true)
+        } catch (e: MediaConflict) {
+            failure(checkNotNull(e.message))
+        } catch (e: MissingMedia) {
+            failure(checkNotNull(e.message))
+        } catch (e: UploadHttpException) {
+            failure("${e.stage} (HTTP ${e.code})", e.code in 500..599 || e.code in listOf(408, 423, 429))
+        } catch (_: BackupPasswordUnavailableException) {
+            failure("备份密码不可用，请重新设置备份密码")
+        } catch (_: IOException) {
+            failure("上传失败，请检查网络连接和文件是否可读", retryable = true)
+        } catch (_: Exception) {
+            failure("备份失败，请检查媒体文件、密钥和服务器设置")
+        }
+    }
+
+    private fun checkVideoNetwork(context: Context) {
+        if (BackupSettings.videoOption(context, VideoOption.UNMETERED) &&
+            context.getSystemService(ConnectivityManager::class.java)?.isActiveNetworkMetered != false
+        ) throw MeteredNetwork()
+    }
 
     suspend fun previewFromWebDav(
         context: Context,
-        fileName: String = WEBDAV_BACKUP_FILENAME
+        fileName: String = WEBDAV_BACKUP_FILENAME,
+        expectedEndpoint: String? = WebDavSettings.endpoint(context)
     ): Pair<BackupPreview?, String> = withContext(Dispatchers.IO) {
-        if (!WebDavSettings.isConfigured(context)) {
-            return@withContext null to "未配置 WebDAV 服务器"
-        }
         try {
-            val url = buildFullUrl(context, fileName)
-            val auth = buildAuthHeader(context)
-                ?: return@withContext null to "未配置 WebDAV 服务器"
-
-            val request = Request.Builder()
-                .url(url)
-                .get()
-                .header("Authorization", auth)
-                .build()
-
-            okHttpClient.newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    val msg = when (resp.code) {
-                        404, 403, 405 -> "恢复失败: 服务器上未找到备份文件 (HTTP ${resp.code})"
-                        401 -> "恢复失败: 认证失败 (HTTP 401)"
-                        else -> "恢复失败: HTTP ${resp.code}"
-                    }
-                    return@withContext null to msg
-                }
-                val body = resp.body.bytes()
-
-                if (BackupCipher.isNzFile(body)) {
-                    val result = previewNzBytes(context, body)
-                    result.first?.let { p ->
-                        PhotoDebugLog.log(
-                            context,
-                            "cloud preview $fileName imageKey=${p.payload.imageKey != null} " +
-                                    "photos=${p.imageCount} sessions=${p.sessionCount} " +
-                                    "recycle=${p.recycleCount} legacy=${p.legacySessionsOnly}"
-                        )
-                    }
-                    return@withContext result
-                }
-
+            require(fileName == WEBDAV_BACKUP_FILENAME || BACKUP_FILENAME_PATTERN.matches(fileName))
+            val remote = remote(expectedEndpoint)
+            val body = remote.read(fileName)
+            val (preview, message) = if (BackupCipher.isNzFile(body)) {
+                previewNzBytes(context, body)
+            } else {
                 val text = String(body, Charsets.UTF_8)
-                val legacyPayload = try {
-                    gson.fromJson(text, WebDavBackupPayload::class.java).normalized()
-                } catch (_: Exception) {
-                    null
+                val payload = runCatching { gson.fromJson(text, WebDavBackupPayload::class.java).normalized() }
+                    .getOrNull()?.takeIf { it.version > 0 }
+                if (payload != null) BackupPreview(payload) to "" else {
+                    val sessions = SessionRepository.parseSessionsJson(context, text)
+                    BackupPreview(WebDavBackupPayload(version = 1, exportedAt = 0L, sessions = sessions),
+                        legacySessionsOnly = true) to ""
                 }
-                if (legacyPayload != null && legacyPayload.version > 0) {
-                    return@withContext BackupPreview(legacyPayload) to ""
-                }
-                val remoteSessions = SessionRepository.parseSessionsJson(context, text)
-                BackupPreview(
-                    payload = WebDavBackupPayload(
-                        version = 1,
-                        exportedAt = 0L,
-                        sessions = remoteSessions
-                    ),
-                    legacySessionsOnly = true
-                ) to ""
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
-            null to "恢复失败: ${e.message ?: "未知错误"}"
-        }
-    }
-
-    suspend fun listWebDavBackups(
-        context: Context
-    ): Pair<List<WebDavBackupFile>, String> = withContext(Dispatchers.IO) {
-        if (!WebDavSettings.isConfigured(context)) {
-            return@withContext emptyList<WebDavBackupFile>() to "未配置 WebDAV 服务器"
-        }
-        try {
-            val baseUrl = WebDavSettings.getUrl(context).trimEnd('/')
-            val encodedPath = encodeWebDavPath(WebDavSettings.getRemotePath(context).trimEnd('/'))
-            val auth = buildAuthHeader(context)
-                ?: return@withContext emptyList<WebDavBackupFile>() to "未配置 WebDAV 服务器"
-
-            val propfindBody = "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
-                    "<d:propfind xmlns:d=\"DAV:\">" +
-                    "<d:prop><d:getcontentlength/><d:getlastmodified/><d:resourcetype/></d:prop>" +
-                    "</d:propfind>"
-
-            val request = Request.Builder()
-                .url("$baseUrl$encodedPath/")
-                .method(
-                    "PROPFIND",
-                    propfindBody.toRequestBody("application/xml".toMediaTypeOrNull())
-                )
-                .header("Authorization", auth)
-                .header("Depth", "1")
-                .build()
-
-            okHttpClient.newCall(request).execute().use { resp ->
-                if (!(resp.isSuccessful || resp.code == 207)) {
-                    val msg = when (resp.code) {
-                        401 -> "获取备份列表失败: 认证失败 (HTTP 401)"
-                        else -> "获取备份列表失败: HTTP ${resp.code}"
-                    }
-                    return@withContext emptyList<WebDavBackupFile>() to msg
-                }
-                val body = resp.body.bytes()
-                parseBackupFileList(body).sortedByDescending { it.timestamp } to ""
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-            emptyList<WebDavBackupFile>() to "获取备份列表失败: ${e.message ?: "未知错误"}"
-        }
-    }
-
-    private fun parseBackupFileList(body: ByteArray): List<WebDavBackupFile> {
-        val files = mutableListOf<WebDavBackupFile>()
-        try {
-            val parser = android.util.Xml.newPullParser()
-            parser.setInput(body.inputStream(), "UTF-8")
-            var eventType = parser.eventType
-            var href: String? = null
-            var lastModified: String? = null
-            var length = -1L
-            var collection = false
-            var inHref = false
-            var inLastModified = false
-            var inLength = false
-
-            while (eventType != XmlPullParser.END_DOCUMENT) {
-                when (eventType) {
-                    XmlPullParser.START_TAG -> when (parser.name) {
-                        "response" -> {
-                            href = null
-                            lastModified = null
-                            length = -1L
-                            collection = false
-                        }
-
-                        "href" -> inHref = true
-                        "getlastmodified" -> inLastModified = true
-                        "getcontentlength" -> inLength = true
-                        "collection" -> collection = true
-                    }
-
-                    XmlPullParser.TEXT -> {
-                        if (inHref) href = parser.text
-                        if (inLastModified) lastModified = parser.text
-                        if (inLength) length = parser.text.toLongOrNull() ?: -1L
-                    }
-
-                    XmlPullParser.END_TAG -> when (parser.name) {
-                        "href" -> inHref = false
-                        "getlastmodified" -> inLastModified = false
-                        "getcontentlength" -> inLength = false
-                        "response" -> {
-                            if (!collection && !href.isNullOrBlank()) {
-                                val fileName = decodeFileNameFromHref(href)
-                                if (fileName != null) {
-                                    val timestamped = parseTimestampedFileName(fileName)
-                                    val file = if (timestamped != null) {
-                                        WebDavBackupFile(
-                                            fileName = fileName,
-                                            type = timestamped.first,
-                                            timestamp = timestamped.second,
-                                            size = length,
-                                            legacy = false
-                                        )
-                                    } else if (fileName == WEBDAV_BACKUP_FILENAME) {
-                                        WebDavBackupFile(
-                                            fileName = fileName,
-                                            type = null,
-                                            timestamp = parseLastModified(lastModified),
-                                            size = length,
-                                            legacy = true
-                                        )
-                                    } else {
-                                        null
-                                    }
-                                    file?.let { files.add(it) }
-                                }
-                            }
-                        }
-                    }
-                }
-                eventType = parser.next()
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
-        return files
-    }
-
-    private fun decodeFileNameFromHref(href: String): String? {
-        val raw = href.substringAfterLast('/').trim()
-        if (raw.isBlank()) return null
-        val decoded = try {
-            java.net.URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8")
+            remote.guard()
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(body)
+            preview?.copy(sourceFile = fileName, sourceEndpoint = remote.endpoint,
+                sourceDigest = java.util.Base64.getEncoder().encodeToString(digest)) to message
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: UploadHttpException) {
+            null to "无法读取备份 (HTTP ${e.code})"
         } catch (_: Exception) {
-            raw
+            null to "无法读取备份，请检查 WebDAV 配置和网络"
         }
-        return decoded.trimEnd('/').ifBlank { null }
     }
+
+    suspend fun listWebDavBackups(context: Context): Pair<List<WebDavBackupFile>, String> =
+        withContext(Dispatchers.IO) {
+            try {
+                backupFiles(remote().list()) to ""
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: UploadHttpException) {
+                emptyList<WebDavBackupFile>() to "获取备份列表失败 (HTTP ${e.code})"
+            } catch (_: Exception) {
+                emptyList<WebDavBackupFile>() to "获取备份列表失败，请检查网络和服务器设置"
+            }
+        }
+
+    private fun backupFiles(list: List<WebDavRemote.Child>) = list.filterNot { it.isDir }.mapNotNull { item ->
+        val parsed = parseTimestampedFileName(item.name)
+        when {
+            parsed != null -> WebDavBackupFile(item.name, parsed.first, parsed.second, item.length, false)
+            item.name == WEBDAV_BACKUP_FILENAME ->
+                WebDavBackupFile(item.name, null, parseLastModified(item.lastModified), item.length, true)
+            else -> null
+        }
+    }.sortedByDescending { it.timestamp }
 
     private fun parseLastModified(text: String?): Long {
         if (text.isNullOrBlank()) return 0L
@@ -669,26 +644,6 @@ object BackupRepository {
                 .toInstant().toEpochMilli()
         } catch (_: Exception) {
             0L
-        }
-    }
-
-    private suspend fun pruneOldBackups(context: Context, type: BackupType) {
-        val keepCount = when (type) {
-            BackupType.AUTO -> BackupSettings.getAutoKeepCount(context)
-            BackupType.MANUAL -> BackupSettings.getManualKeepCount(context)
-        }
-        val (files, _) = listWebDavBackups(context)
-        val candidates = files
-            .filter { !it.legacy && it.type == type }
-            .sortedByDescending { it.timestamp }
-        if (candidates.size <= keepCount) return
-        val auth = buildAuthHeader(context) ?: return
-        candidates.drop(keepCount).forEach { file ->
-            val url = buildFullUrl(context, file.fileName)
-            if (!deleteRemoteFile(url, auth)) {
-                Log.w("BackupRepository", "清理过期备份失败: ${file.fileName}")
-            }
-            deleteRemoteFile(buildFullUrl(context, metaFileName(file.fileName)), auth)
         }
     }
 
@@ -725,10 +680,26 @@ object BackupRepository {
         }
     }
 
-    suspend fun autoBackupIfNeeded(context: Context) {
-        if (!WebDavSettings.isAutoBackupEnabled(context)) return
-        if (!WebDavSettings.isConfigured(context)) return
-        backupToWebDav(context, BackupModules.ALL, BackupType.AUTO)
+    suspend fun autoBackupIfNeeded(
+        context: Context,
+        retryInBackground: Boolean = true,
+        expectedEndpoint: String = WebDavSettings.endpoint(context)
+    ): UploadResult? {
+        if (expectedEndpoint != WebDavSettings.endpoint(context)) {
+            return UploadResult(false, "WebDAV 目标已更改，本次备份已停止")
+        }
+        if (!WebDavSettings.isAutoBackupEnabled(context) || !WebDavSettings.isConfigured(context)) return null
+        // This upload takes a fresh snapshot and supersedes any earlier automatic retry.
+        WebDavBackupWorker.cancelAutomatic(context)
+        val modules = BackupModules.ALL.copy(videos = BackupSettings.videoOption(context, VideoOption.AUTO))
+        val result = backupToWebDav(context, modules, BackupType.AUTO, expectedEndpoint)
+        if (result.waitForUnmetered || (retryInBackground && result.retryable &&
+                BackupSettings.videoOption(context, VideoOption.RETRY))) {
+            if (WebDavSettings.endpoint(context) == expectedEndpoint) {
+                WebDavBackupWorker.enqueue(context, expectedEndpoint = expectedEndpoint)
+            }
+        }
+        return result
     }
 
     // ── 图片备份：本地文件夹导出/导入 ──
@@ -736,21 +707,8 @@ object BackupRepository {
     private fun safeRecordKey(session: Session): String =
         Mappers.sessionKey(session).replace(':', '-')
 
-    private fun photoUrlPath(recordKey: String, photoId: String): String =
-        "$PHOTO_DIR_NAME/$recordKey/$photoId$PHOTO_FILE_EXT"
-
     private fun metaFileName(backupFileName: String): String =
         backupFileName.removeSuffix(".nz") + META_FILE_EXT
-
-    private suspend fun collectPhotoSessions(
-        context: Context,
-        modules: BackupModules
-    ): List<Session> = buildList {
-        if (modules.sessions) addAll(SessionRepository.loadSessions(context))
-        if (modules.recycleBin) {
-            addAll(RecycleRepository.loadRecycleBin(context).map { it.session })
-        }
-    }.distinctBy { safeRecordKey(it) }
 
     suspend fun exportToFolder(
         context: Context,
@@ -763,20 +721,15 @@ object BackupRepository {
                 return@withContext false to "所选文件夹不为空，请选择空文件夹"
             }
             val dataName = backupFileName(BackupType.MANUAL, System.currentTimeMillis())
-            val dataEntry = folder.createFile(
-                folder.rootDocId(),
-                dataName,
-                "application/octet-stream"
-            ) ?: return@withContext false to "无法创建备份文件"
-            if (!folder.writeBytes(dataEntry, exportNzBytes(context, modules))) {
-                return@withContext false to "无法写入备份文件"
-            }
-
+            val payload = snapshot(context, modules)
+            val data = encodePayload(context, payload)
+            val videos = if (modules.videos) payload.videoBackup(context) else null
+            videos?.export(folder)
             var photoCount = 0
             if (modules.images) {
                 val imagesDir = folder.createDirectory(folder.rootDocId(), PHOTO_DIR_NAME)
                 if (imagesDir != null) {
-                    for (session in collectPhotoSessions(context, modules)) {
+                    for (session in payload.mediaSessions()) {
                         if (session.photos.isEmpty()) continue
                         val recordDir = folder.createDirectory(
                             imagesDir.docId,
@@ -801,14 +754,18 @@ object BackupRepository {
                     }
                 }
             }
-            true to if (photoCount > 0) {
-                "导出成功（含 $photoCount 张图片）"
-            } else {
-                "导出成功"
+            // Write the manifest last so interrupted video exports cannot appear complete.
+            currentCoroutineContext().ensureActive()
+            val dataEntry = folder.createFile(folder.rootDocId(), dataName, "application/octet-stream")
+                ?: return@withContext false to "无法创建备份文件"
+            if (!folder.writeBytes(dataEntry, data)) {
+                return@withContext false to "无法写入备份文件"
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
-            false to "导出失败: ${e.message ?: "未知错误"}"
+            true to "导出成功（图片 $photoCount 张，视频 ${videos?.entries?.size ?: 0} 个）"
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false to "导出未完成，请检查媒体文件、备份密钥及可用空间"
         }
     }
 
@@ -869,7 +826,7 @@ object BackupRepository {
         var restored = 0
         var failed = 0
         sessions.forEach { session ->
-            session.photos.forEach inner@{ photo ->
+            session.photos.orEmpty().forEach inner@{ photo ->
                 val target = SessionPhotoManager.photoFile(context, photo.id)
                 if (target.exists()) return@inner
                 val entry = filesById[photo.id] ?: run {
@@ -900,359 +857,153 @@ object BackupRepository {
         restored
     }
 
-    // ── 图片备份：WebDAV 增量上传与清理 ──
+    private fun retained(remote: WebDavRemote) = remote.list().filter {
+        !it.isDir && (BACKUP_FILENAME_PATTERN.matches(it.name) || it.name == WEBDAV_BACKUP_FILENAME)
+    }.associateBy { it.name }
 
-    private fun registryPrefs(context: Context) =
-        context.getSharedPreferences(PHOTO_REGISTRY_PREFS, Context.MODE_PRIVATE)
-
-    private fun photoRegistryIdentity(context: Context): String =
-        "${WebDavSettings.getUrl(context)}|${WebDavSettings.getRemotePath(context)}|" +
-                WebDavSettings.getUsername(context)
-
-    private fun loadUploadedPhotoKeys(context: Context): MutableSet<String> =
-        (registryPrefs(context)
-            .getStringSet(photoRegistryIdentity(context), emptySet()) ?: emptySet())
-            .toMutableSet()
-
-    private fun saveUploadedPhotoKeys(context: Context, keys: Set<String>) {
-        registryPrefs(context).edit()
-            .putStringSet(photoRegistryIdentity(context), keys)
-            .apply()
-    }
-
-    private suspend fun uploadPhotosToWebDav(context: Context, sessions: List<Session>) {
-        if (sessions.isEmpty()) return
-        val auth = buildAuthHeader(context) ?: return
-        if (!ensureRemotePath(context, listOf(PHOTO_DIR_NAME))) return
-        val uploaded = loadUploadedPhotoKeys(context)
-        val mediaType = "application/octet-stream".toMediaTypeOrNull()
-        var changed = false
-        var uploadedCount = 0
-        var failedCount = 0
-
-        for (session in sessions) {
-            val recordKey = safeRecordKey(session)
-            for (photo in session.photos) {
-                val registryKey = "$recordKey/${photo.id}"
-                if (registryKey in uploaded) continue
-                val file = SessionPhotoManager.photoFile(context, photo.id)
-                if (!file.exists()) continue
-                val encrypted = try {
-                    PhotoCipher.encrypt(context, file.readBytes())
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                    continue
-                }
-                val url = buildFullUrl(context, photoUrlPath(recordKey, photo.id))
-                var code = tryPut(url, auth, encrypted, mediaType)
-                if (code == 409) {
-                    code = if (ensureRemotePath(context, listOf(PHOTO_DIR_NAME, recordKey))) {
-                        tryPut(url, auth, encrypted, mediaType)
+    /** Lock one snapshot or one media file at a time, so a waiting save can run between checks. */
+    internal suspend fun checkWebDavMedia(
+        context: Context, endpoint: String, progress: suspend (String) -> Unit
+    ): String = withContext(Dispatchers.IO) {
+        val remote = remote(endpoint)
+        val registry = MediaUploadRegistry(context, remote.target)
+        val sync = MediaSync(remote, registry) { it.file(context) }
+        val backups = backupLock.withLock { retained(remote) }
+        if (backups.isEmpty()) return@withContext "没有可检查的云端备份"
+        val index = MediaCheckIndex(backups.filterValues { it.tag == null }.keys)
+        for ((i, path) in backups.keys.withIndex()) {
+            progress("正在读取备份 ${i + 1}/${backups.size}")
+            backupLock.withLock {
+                remote.guard()
+                try {
+                    val bytes = remote.read(path)
+                    // Only authenticated snapshots can authorize a repair.
+                    val payload = previewNzBytes(context, bytes).first?.payload
+                    if (payload == null || payload.version !in 1..5) {
+                        index.skippedBackup()
                     } else {
-                        -1
+                        index.add(path, bytes, WebDavMedia.entries(payload))
                     }
-                }
-                if (code in 200..299) {
-                    uploaded += registryKey
-                    changed = true
-                    uploadedCount++
-                } else {
-                    failedCount++
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: DestinationChanged) {
+                    throw e
+                } catch (e: UploadHttpException) {
+                    if (e.code == 401 || e.code == 403) throw e
+                    index.skippedBackup()
+                } catch (_: Exception) {
+                    index.skippedBackup()
                 }
             }
         }
-        if (changed) saveUploadedPhotoKeys(context, uploaded)
-        if (uploadedCount > 0 || failedCount > 0) {
-            PhotoDebugLog.log(
-                context,
-                "upload: new=$uploadedCount failed=$failedCount"
-            )
-        }
-    }
-
-    private fun uploadBackupMeta(
-        context: Context,
-        backupName: String,
-        sessions: List<Session>
-    ): Boolean {
-        val auth = buildAuthHeader(context) ?: return false
-        val records = sessions.map { safeRecordKey(it) }.distinct()
-        val json = gson.toJson(mapOf("records" to records))
-        val encrypted = try {
-            PhotoCipher.encrypt(context, json.toByteArray(Charsets.UTF_8))
-        } catch (e: Exception) {
-            e.printStackTrace()
-            return false
-        }
-        val mediaType = "application/octet-stream".toMediaTypeOrNull()
-        val url = buildFullUrl(context, metaFileName(backupName))
-        var code = tryPut(url, auth, encrypted, mediaType)
-        if (code == 409) {
-            code = if (ensureRemoteDirectory(context)) {
-                tryPut(url, auth, encrypted, mediaType)
-            } else {
-                -1
-            }
-        }
-        val ok = code in 200..299
-        if (!ok) PhotoDebugLog.log(context, "meta upload fail code=$code")
-        return ok
-    }
-
-    private suspend fun maybeCleanupOrphanPhotos(context: Context, type: BackupType) {
-        val last = registryPrefs(context).getLong(PHOTO_CLEANUP_TIME_KEY, 0L)
-        val now = System.currentTimeMillis()
-        if (type != BackupType.MANUAL && now - last < PHOTO_CLEANUP_INTERVAL) return
-        registryPrefs(context).edit().putLong(PHOTO_CLEANUP_TIME_KEY, now).apply()
-        try {
-            cleanupOrphanPhotos(context)
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
-    }
-
-    private data class RemoteChild(val name: String, val isDir: Boolean)
-
-    private fun parseRemoteChildren(body: ByteArray): List<RemoteChild> {
-        val result = mutableListOf<RemoteChild>()
-        try {
-            val parser = android.util.Xml.newPullParser()
-            parser.setInput(body.inputStream(), "UTF-8")
-            var eventType = parser.eventType
-            var href: String? = null
-            var inHref = false
-            var isCollection = false
-            while (eventType != XmlPullParser.END_DOCUMENT) {
-                when (eventType) {
-                    XmlPullParser.START_TAG -> when (parser.name) {
-                        "response" -> {
-                            href = null
-                            isCollection = false
-                        }
-
-                        "href" -> inHref = true
-                        "collection" -> isCollection = true
-                    }
-
-                    XmlPullParser.TEXT -> if (inHref) href = parser.text
-                    XmlPullParser.END_TAG -> when (parser.name) {
-                        "href" -> inHref = false
-                        "response" -> {
-                            val name = href?.let { decodeFileNameFromHref(it) }
-                            if (!name.isNullOrBlank()) {
-                                result += RemoteChild(name, isCollection)
-                            }
+        val entries = index.entries
+        for ((i, item) in entries.withIndex()) {
+            progress("正在检查图片和视频 ${i + 1}/${entries.size}")
+            backupLock.withLock {
+                remote.guard()
+                val result = try {
+                    if (index.conflict(item)) {
+                        registry.markConflict(item.path)
+                        MediaCheck.CONFLICT
+                    } else {
+                        sync.check(item) {
+                            // A concurrent backup may have pruned or replaced a source snapshot.
+                            index.canRepair(item) && retained(remote) == backups &&
+                                    index.unchanged(item, remote::read)
                         }
                     }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: DestinationChanged) {
+                    throw e
+                } catch (e: MediaRegistryException) {
+                    throw e
+                } catch (e: UploadHttpException) {
+                    if (e.code == 401 || e.code == 403) throw e
+                    MediaCheck.UNCHECKED
+                } catch (_: IOException) {
+                    MediaCheck.UNCHECKED
                 }
-                eventType = parser.next()
+                index.record(result)
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
         }
-        return result
+        remote.guard()
+        index.report()
     }
 
-    private fun listRemoteChildren(
-        context: Context,
-        auth: String,
-        relativePath: String
-    ): List<RemoteChild> {
-        val normalized = relativePath.trim('/')
-        val url = buildFullUrl(context, if (normalized.isEmpty()) "/" else "$normalized/")
-        val propfindBody = "<?xml version=\"1.0\" encoding=\"utf-8\"?>" +
-                "<d:propfind xmlns:d=\"DAV:\">" +
-                "<d:prop><d:resourcetype/></d:prop>" +
-                "</d:propfind>"
-        val request = Request.Builder()
-            .url(url)
-            .method("PROPFIND", propfindBody.toRequestBody("application/xml".toMediaTypeOrNull()))
-            .header("Authorization", auth)
-            .header("Depth", "1")
-            .build()
-        return try {
-            okHttpClient.newCall(request).execute().use { resp ->
-                if (!(resp.isSuccessful || resp.code == 207)) return emptyList()
-                parseRemoteChildren(resp.body.bytes())
-            }.filter { child ->
-                child.name.isNotBlank() &&
-                        child.name != normalized.substringAfterLast('/')
-            }
-        } catch (e: Exception) {
-            e.printStackTrace()
-            emptyList()
-        }
-    }
-
-    private fun deleteRemoteFolder(
-        context: Context,
-        auth: String,
-        relativePath: String
-    ): Boolean {
-        val normalized = relativePath.trim('/')
-        var ok = true
-        listRemoteChildren(context, auth, normalized).forEach { child ->
-            val childPath = "$normalized/${child.name}"
-            val url = buildFullUrl(context, if (child.isDir) "$childPath/" else childPath)
-            if (!deleteRemoteFile(url, auth)) ok = false
-        }
-        val folderUrl = buildFullUrl(context, "$normalized/")
-        return deleteRemoteFile(folderUrl, auth) && ok
-    }
-
-    private suspend fun cleanupOrphanPhotos(context: Context) {
-        val (files, _) = listWebDavBackups(context)
-        val backups = files.filter { !it.legacy }
-        if (backups.isEmpty()) {
-            PhotoDebugLog.log(context, "cleanup: no current backups, skip")
-            return
-        }
-        val auth = buildAuthHeader(context) ?: return
-        val key = try {
-            Base64.decode(PhotoCipher.getImageKeyBase64(context), Base64.NO_WRAP)
-        } catch (_: Exception) {
-            return
-        }
-
-        val referenced = mutableSetOf<String>()
-        for (file in backups) {
-            val request = Request.Builder()
-                .url(buildFullUrl(context, metaFileName(file.fileName)))
-                .get()
-                .header("Authorization", auth)
-                .build()
-            val body = try {
-                okHttpClient.newCall(request).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        PhotoDebugLog.log(
-                            context,
-                            "cleanup: meta missing ${file.fileName} code=${resp.code}"
-                        )
-                        return
-                    }
-                    resp.body.bytes()
-                }
-            } catch (e: Exception) {
-                PhotoDebugLog.logThrowable(context, "cleanup: meta error ${file.fileName}", e)
-                return
-            }
-            val plain = PhotoCipher.decryptWithKey(key, body)
-            if (plain == null) {
-                PhotoDebugLog.log(context, "cleanup: meta decrypt fail ${file.fileName}")
-                return
-            }
-            val records = try {
-                JsonParser.parseString(String(plain, Charsets.UTF_8))
-                    .asJsonObject.getAsJsonArray("records")
-                    ?.mapNotNull { it.asString }
-                    ?: return
-            } catch (e: Exception) {
-                PhotoDebugLog.log(context, "cleanup: meta parse fail ${file.fileName}")
-                return
-            }
-            referenced += records
-        }
-
-        val uploaded = loadUploadedPhotoKeys(context)
-        var registryChanged = false
-        var deletedFolders = 0
-        listRemoteChildren(context, auth, "$PHOTO_DIR_NAME/")
-            .filter { it.isDir && it.name !in referenced }
-            .forEach { folder ->
-                deleteRemoteFolder(context, auth, "$PHOTO_DIR_NAME/${folder.name}")
-                deletedFolders++
-                if (uploaded.removeAll { it.startsWith(folder.name + "/") }) {
-                    registryChanged = true
+    internal suspend fun maintainWebDavMedia(
+        context: Context, endpoint: String, manual: Boolean, scanMedia: Boolean
+    ): String = withContext(Dispatchers.IO) {
+        val remote = remote(endpoint)
+        val type = if (manual) BackupType.MANUAL else BackupType.AUTO
+        val keep = if (manual) BackupSettings.getManualKeepCount(context) else BackupSettings.getAutoKeepCount(context)
+        val settings = context.getSharedPreferences("webdav_media_reports", Context.MODE_PRIVATE)
+        val lastScan = "last-scan/$endpoint"
+        maintenanceLock.withLock {
+            val listing = backupLock.withLock { retained(remote) }
+            val expired = backupFiles(listing.values.toList()).filter { it.type == type }.drop(keep)
+            for (file in expired) {
+                backupLock.withLock {
+                    remote.delete(file.fileName, listing[file.fileName]?.tag)
+                    remote.delete(metaFileName(file.fileName))
                 }
             }
-        if (registryChanged) saveUploadedPhotoKeys(context, uploaded)
-        PhotoDebugLog.log(
-            context,
-            "cleanup: backups=${backups.size} referenced=${referenced.size} deleted=$deletedFolders"
-        )
+            val status = "已清理 ${expired.size} 份过期备份"
+            val elapsed = System.currentTimeMillis() - settings.getLong(lastScan, 0)
+            if (!scanMedia || (!manual && elapsed in 0 until CLEANUP_INTERVAL)) return@withLock status
+
+            val snapshots = backupLock.withLock { retained(remote) }
+            if (snapshots.isEmpty() || WEBDAV_BACKUP_FILENAME in snapshots) {
+                return@withLock "$status。没有完整清单，已跳过媒体清理"
+            }
+            suspend fun localPaths(): Set<String> {
+                val media = snapshot(context, BackupModules(
+                    taxonomy = false, aiConfig = false, images = true, videos = true
+                ))
+                return WebDavMedia.entries(media).mapTo(mutableSetOf()) { it.path }
+            }
+            val (local, key) = backupLock.withLock {
+                localPaths() to Base64.decode(PhotoCipher.getImageKeyBase64(context), Base64.NO_WRAP)
+            }
+            val count = cleanupWebDavMedia(
+                remote, MediaUploadRegistry(context, remote.target), backupLock, snapshots.keys, key, local
+            ) {
+                check(snapshots == retained(remote) && local == localPaths())
+            }
+            remote.guard()
+            settings.edit().putLong(lastScan, System.currentTimeMillis()).apply()
+            "$status，已清理 $count 个无引用媒体文件"
+        }
     }
 
-    // ── 图片备份：WebDAV 恢复下载 ──
-
-    fun queuePhotoDownload(context: Context) {
-        PhotoSyncWorker.enqueue(context)
-    }
-
-    suspend fun downloadMissingPhotosFromWebDav(context: Context): Int =
-        withContext(Dispatchers.IO) {
-            WebDavSettings.preload(context)
-            if (!WebDavSettings.isConfigured(context)) {
-                PhotoDebugLog.log(context, "download: not configured")
-                return@withContext 0
-            }
-            val auth = buildAuthHeader(context) ?: run {
-                PhotoDebugLog.log(context, "download: no auth header")
-                return@withContext 0
-            }
-            val key = try {
-                Base64.decode(PhotoCipher.getImageKeyBase64(context), Base64.NO_WRAP)
-            } catch (_: Exception) {
-                PhotoDebugLog.log(context, "download: image key unavailable")
-                return@withContext 0
-            }
-            val sessions = buildList {
-                addAll(SessionRepository.loadSessions(context))
-                addAll(RecycleRepository.loadRecycleBin(context).map { it.session })
-            }.distinctBy { safeRecordKey(it) }
-
-            val totalPhotos = sessions.sumOf { it.photos.size }
-            val missing = sessions.sumOf { session ->
-                session.photos.count { !SessionPhotoManager.photoFile(context, it.id).exists() }
-            }
-            PhotoDebugLog.log(
-                context,
-                "download: sessions=${sessions.size} photos=$totalPhotos missing=$missing"
-            )
-
+    // Only jobs enqueued by older app versions still use this path.
+    suspend fun downloadMissingPhotosFromWebDav(context: Context): Int = withContext(Dispatchers.IO) {
+        backupLock.withLock {
+            if (!WebDavSettings.isConfigured(context)) return@withLock 0
+            val remote = remote()
+            val registry = MediaUploadRegistry(context, remote.target)
+            val payload = snapshot(context, BackupModules(taxonomy = false, aiConfig = false))
+            val batch = VideoRestore()
             var restored = 0
-            var failed = 0
-            for (session in sessions) {
-                val recordKey = safeRecordKey(session)
-                for (photo in session.photos) {
-                    val target = SessionPhotoManager.photoFile(context, photo.id)
+            try {
+                for (item in WebDavMedia.entries(payload)) {
+                    val target = item.file(context)
                     if (target.exists()) continue
-                    val request = Request.Builder()
-                        .url(buildFullUrl(context, photoUrlPath(recordKey, photo.id)))
-                        .get()
-                        .header("Authorization", auth)
-                        .build()
-                    val (plain, code) = try {
-                        okHttpClient.newCall(request).execute().use { resp ->
-                            if (!resp.isSuccessful) {
-                                null to resp.code
-                            } else {
-                                val bytes = resp.body.bytes()
-                                PhotoCipher.decryptWithKey(key, bytes) to resp.code
-                            }
-                        }
-                    } catch (e: Exception) {
-                        PhotoDebugLog.logThrowable(context, "download error $recordKey/${photo.id}", e)
-                        null to -1
-                    }
-                    if (plain == null) {
-                        failed++
-                        PhotoDebugLog.log(
-                            context,
-                            "download fail $recordKey/${photo.id} code=$code"
-                        )
-                        continue
-                    }
-                    if (runCatching { target.outputStream().use { it.write(plain) } }.isSuccess) {
+                    try {
+                        remote.open(item.path).use { input -> batch.restore(target) { item.decrypt(input, it) } }
                         restored++
-                        if (restored % 5 == 0) SessionPhotoManager.notifyPhotosChanged()
-                    } else {
-                        failed++
-                        PhotoDebugLog.log(context, "download write fail $recordKey/${photo.id}")
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        registry.invalidate(item.path)
+                        throw e
                     }
                 }
+            } finally {
+                batch.finish { localMediaSessions(context).flatMap { s -> s.photos.map { it.id } }.toSet() }
+                if (restored > 0) SessionPhotoManager.notifyPhotosChanged()
             }
-            if (restored > 0) SessionPhotoManager.notifyPhotosChanged()
-            PhotoDebugLog.log(context, "download done: restored=$restored failed=$failed")
             restored
         }
+    }
 }

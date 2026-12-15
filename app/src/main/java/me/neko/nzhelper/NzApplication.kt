@@ -9,6 +9,8 @@ import com.google.gson.JsonSerializer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import me.neko.nzhelper.core.util.SessionVideoManager
 import me.neko.nzhelper.core.crash.CrashHandler
 import me.neko.nzhelper.core.database.DbBootstrap
 import me.neko.nzhelper.core.notification.NotificationUtil
@@ -58,5 +60,6 @@ class NzApplication : Application() {
             .create()
 
         DbBootstrap.start(this)
+        appScope.launch { SessionVideoManager.cleanTemporaryFiles(this@NzApplication) }
     }
 }

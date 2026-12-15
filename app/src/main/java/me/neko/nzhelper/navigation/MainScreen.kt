@@ -49,6 +49,7 @@ import me.neko.nzhelper.core.database.ProfileSummaryRepository
 import me.neko.nzhelper.core.datastore.UpdateSettings
 import me.neko.nzhelper.core.model.Session
 import me.neko.nzhelper.core.model.SessionPhoto
+import me.neko.nzhelper.core.model.SessionVideo
 import me.neko.nzhelper.core.util.UpdateCheckManager
 import me.neko.nzhelper.feature.achievement.components.AchievementUnlockDialog
 import me.neko.nzhelper.feature.addrecord.AddRecordFlow
@@ -188,7 +189,8 @@ fun MainScreen(
         flow: AddRecordFlow,
         elapsedSeconds: Int,
         session: Session? = null,
-        timerPhotos: List<SessionPhoto> = emptyList()
+        timerPhotos: List<SessionPhoto> = emptyList(),
+        timerVideos: List<SessionVideo> = emptyList()
     ) {
         val editArg = session?.let {
             "&editSession=${Uri.encode(NzApplication.gson.toJson(it))}"
@@ -196,7 +198,12 @@ fun MainScreen(
         val photoArg = if (timerPhotos.isEmpty()) "" else {
             "&timerPhotos=${Uri.encode(NzApplication.gson.toJson(timerPhotos))}"
         }
-        rootNavController.navigate("add_record?flow=${flow.key}&elapsed=$elapsedSeconds$editArg$photoArg")
+        val videoArg = if (timerVideos.isEmpty()) "" else {
+            "&timerVideos=${Uri.encode(NzApplication.gson.toJson(timerVideos))}"
+        }
+        rootNavController.navigate(
+            "add_record?flow=${flow.key}&elapsed=$elapsedSeconds$editArg$photoArg$videoArg"
+        )
     }
 
     // ── UI ──
@@ -236,8 +243,8 @@ fun MainScreen(
                     BottomNavItem.Home.route -> HomeScreen(
                         isActive = isCurrentPage && !isLocked,
                         stopRequestId = if (isLocked) 0 else stopRequestId,
-                        onOpenAddRecord = { flow, elapsed, photos ->
-                            openAddRecord(flow, elapsed, timerPhotos = photos)
+                        onOpenAddRecord = { flow, elapsed, photos, videos ->
+                            openAddRecord(flow, elapsed, timerPhotos = photos, timerVideos = videos)
                         },
                         onOpenHistory = {
                             scope.launch {
@@ -260,7 +267,7 @@ fun MainScreen(
                         }
                     )
                     BottomNavItem.History.route -> HistoryScreen(
-                        isActive = isCurrentPage,
+                        isActive = isCurrentPage && !isLocked,
                         periodFilter = historyPeriodFilter,
                         onClearPeriodFilter = { historyPeriodFilter = null },
                         onEditRecord = { session ->

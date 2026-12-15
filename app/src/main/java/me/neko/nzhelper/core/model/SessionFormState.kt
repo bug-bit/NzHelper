@@ -24,6 +24,7 @@ data class SessionFormState(
     val ejaculation: String = "",
     val rating: Float = 3f,
     val photos: List<SessionPhoto> = emptyList(),
+    val videos: List<SessionVideo> = emptyList(),
     val durationHour: String = "",
     val durationMinute: String = "",
     val durationSecond: String = "",

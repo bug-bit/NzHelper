@@ -13,6 +13,18 @@ data class SessionPhoto(
 )
 
 @Immutable
+data class SessionVideo(
+    @SerializedName("id") val id: String,
+    @SerializedName("width") val width: Int,
+    @SerializedName("height") val height: Int,
+    @SerializedName("durationMs") val durationMs: Long,
+    @SerializedName("sizeBytes") val sizeBytes: Long,
+    @SerializedName("hasAudio") val hasAudio: Boolean,
+    @SerializedName("codec") val codec: String = "hevc",
+    @SerializedName("container") val container: String = "mov"
+)
+
+@Immutable
 data class Session(
     @SerializedName("timestamp") val timestamp: LocalDateTime,
     @SerializedName("duration") val duration: Int,
@@ -42,6 +54,7 @@ data class Session(
     @SerializedName("locations") val locations: List<String> = emptyList(),
 
     @SerializedName("photos") val photos: List<SessionPhoto> = emptyList(),
+    @SerializedName("videos") val videos: List<SessionVideo> = emptyList(),
 
     // ── legacy（仅兼容旧数据 / 迁移用）──
     @SerializedName("location") val location: String = "",
@@ -49,6 +62,9 @@ data class Session(
     @SerializedName("mood") val mood: String = "",
     @SerializedName("props") val props: String = ""
 ) {
+    // Gson uses this constructor for pre-media backups and recycle bin entries.
+    private constructor() : this(LocalDateTime.MIN, 0, "", 0f, false)
+
     companion object {
         const val DEFAULT_CATEGORY_ID: String = "cat_self"
     }
@@ -75,6 +91,8 @@ fun SessionFormState.toSession(
         duration = duration,
         remark = remark,
         rating = rating,
+        photos = photos,
+        videos = videos,
         climax = false,
         categoryId = categoryId,
         tagIds = tagIds,
@@ -102,7 +120,7 @@ data class RecycleBinItem(
 
 @Immutable
 data class WebDavBackupPayload(
-    @SerializedName("version") val version: Int = 4,
+    @SerializedName("version") val version: Int = 5,
     @SerializedName("exportedAt") val exportedAt: Long,
     @SerializedName("sessions") val sessions: List<Session>? = emptyList(),
     @SerializedName("recycleBin") val recycleBin: List<RecycleBinItem>? = emptyList(),
@@ -111,7 +129,8 @@ data class WebDavBackupPayload(
     @SerializedName("tags") val tags: List<TagDef>? = emptyList(),
     @SerializedName("archivedTags") val archivedTags: List<TagDef>? = emptyList(),
     @SerializedName("aiConfig") val aiConfig: Map<String, String>? = null,
-    @SerializedName("imageKey") val imageKey: String? = null
+    @SerializedName("imageKey") val imageKey: String? = null,
+    @SerializedName("videoKey") val videoKey: String? = null
 ) {
     fun normalized(): WebDavBackupPayload = copy(
         sessions = sessions.orEmpty(),
@@ -129,10 +148,11 @@ data class BackupModules(
     val recycleBin: Boolean = true,
     val taxonomy: Boolean = true,
     val aiConfig: Boolean = true,
-    val images: Boolean = true
+    val images: Boolean = true,
+    val videos: Boolean = false
 ) {
     val noneSelected: Boolean
-        get() = !sessions && !recycleBin && !taxonomy && !aiConfig && !images
+        get() = !sessions && !recycleBin && !taxonomy && !aiConfig && !images && !videos
 
     companion object {
         val ALL = BackupModules()

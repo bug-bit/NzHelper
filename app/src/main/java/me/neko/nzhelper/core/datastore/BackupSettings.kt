@@ -34,4 +34,20 @@ object BackupSettings {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit { putInt(KEY_MANUAL_KEEP_COUNT, count.coerceIn(MIN_KEEP, MAX_KEEP)) }
     }
+
+    enum class VideoOption(val key: String, val default: Boolean) {
+        AUTO("video_auto", false),
+        UNMETERED("video_unmetered", true),
+        RETRY("video_retry", true),
+        DEDUPLICATE("video_deduplicate", true)
+    }
+
+    fun videoOption(context: Context, option: VideoOption): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(option.key, option.default)
+
+    fun setVideoOption(context: Context, option: VideoOption, enabled: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit { putBoolean(option.key, enabled) }
+    }
 }

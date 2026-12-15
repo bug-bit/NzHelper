@@ -30,6 +30,8 @@ import me.neko.nzhelper.core.database.DbBootstrap
 import me.neko.nzhelper.core.datastore.OnboardingSettings
 import me.neko.nzhelper.core.model.Session
 import me.neko.nzhelper.core.model.SessionPhoto
+import me.neko.nzhelper.core.model.SessionVideo
+import me.neko.nzhelper.core.service.TimerService
 import me.neko.nzhelper.feature.about.AboutScreen
 import me.neko.nzhelper.feature.about.OpenSourceScreen
 import me.neko.nzhelper.feature.achievement.AchievementScreen
@@ -140,7 +142,7 @@ class MainActivity : AppCompatActivity() {
                 }
                 composable(
                     route = "add_record?flow={flow}&elapsed={elapsed}&editSession={editSession}" +
-                            "&timerPhotos={timerPhotos}",
+                            "&timerPhotos={timerPhotos}&timerVideos={timerVideos}",
                     arguments = listOf(
                         navArgument("flow") {
                             type = NavType.StringType
@@ -151,6 +153,10 @@ class MainActivity : AppCompatActivity() {
                             defaultValue = 0
                         },
                         navArgument("editSession") {
+                            type = NavType.StringType
+                            defaultValue = ""
+                        },
+                        navArgument("timerVideos") {
                             type = NavType.StringType
                             defaultValue = ""
                         },
@@ -179,6 +185,12 @@ class MainActivity : AppCompatActivity() {
                             NzApplication.gson.fromJson(json, Array<SessionPhoto>::class.java).toList()
                         }
                     }
+                    val timerVideos = remember(backStackEntry) {
+                        val json = backStackEntry.arguments?.getString("timerVideos").orEmpty()
+                        if (json.isBlank()) emptyList() else {
+                            NzApplication.gson.fromJson(json, Array<SessionVideo>::class.java).toList()
+                        }
+                    }
                     AddRecordScreen(
                         flow = AddRecordFlow.fromKey(
                             backStackEntry.arguments?.getString("flow")
@@ -187,6 +199,12 @@ class MainActivity : AppCompatActivity() {
                             backStackEntry.arguments?.getInt("elapsed") ?: 0,
                         editSession = editSession,
                         timerPhotos = timerPhotos,
+                        timerVideos = timerVideos,
+                        onResumeTimer = {
+                            startService(Intent(this@MainActivity, TimerService::class.java).apply {
+                                action = TimerService.ACTION_START
+                            })
+                        },
                         onClose = { navController.popBackStack() }
                     )
                 }

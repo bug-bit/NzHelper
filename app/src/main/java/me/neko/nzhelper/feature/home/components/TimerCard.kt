@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -33,6 +34,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material.icons.outlined.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -66,6 +68,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import me.neko.nzhelper.core.util.SessionPhotoManager
+import me.neko.nzhelper.core.util.SessionVideoManager
 import me.neko.nzhelper.core.util.formatTime
 import me.neko.nzhelper.feature.statistics.model.LatestSessionInfo
 import me.neko.nzhelper.ui.component.setting.TrailingArrowIcon
@@ -79,9 +82,12 @@ fun TimerCard(
     onStop: () -> Unit,
     onReset: () -> Unit,
     photoCount: Int,
-    photoBusy: Boolean,
+    mediaBusy: Boolean,
     onTakePhoto: (() -> Unit)?,
-    onViewPhotos: () -> Unit,
+    videoCount: Int,
+    onRecordVideo: (() -> Unit)?,
+    videoProgress: @Composable () -> Unit,
+    onViewMedia: () -> Unit,
     modifier: Modifier = Modifier,
     latestInfo: LatestSessionInfo? = null,
     isLoading: Boolean = false,
@@ -151,7 +157,7 @@ fun TimerCard(
 
             TimerActionGroup(
                 isRunning = isRunning,
-                photoBusy = photoBusy,
+                mediaBusy = mediaBusy,
                 onToggleRun = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     onToggleRun()
@@ -163,8 +169,10 @@ fun TimerCard(
                 onReset = onReset
             )
 
-            if (photoCount > 0 || ((isRunning || isPaused) && onTakePhoto != null)) {
+            val hasMedia = photoCount > 0 || videoCount > 0
+            if (hasMedia || ((isRunning || isPaused) && (onTakePhoto != null || onRecordVideo != null))) {
                 val limit = SessionPhotoManager.MAX_PHOTOS_PER_SESSION
+                val videoLimit = SessionVideoManager.MAX_VIDEOS_PER_SESSION
                 Spacer(Modifier.height(8.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -173,37 +181,39 @@ fun TimerCard(
                 ) {
                     FilledTonalButton(
                         onClick = { onTakePhoto?.invoke() },
-                        enabled = onTakePhoto != null && !photoBusy && photoCount < limit,
+                        enabled = onTakePhoto != null && !mediaBusy && photoCount < limit,
+                        contentPadding = PaddingValues(horizontal = 4.dp),
                         modifier = Modifier.weight(1f)
                     ) {
-                        if (photoBusy) {
-                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                        } else {
-                            Icon(Icons.Outlined.PhotoCamera, null, modifier = Modifier.size(20.dp))
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            when {
-                                photoBusy -> "正在处理照片…"
-                                photoCount >= limit -> "已拍满 $limit 张"
-                                else -> "拍照（$photoCount/$limit）"
-                            }
-                        )
+                        Icon(Icons.Outlined.PhotoCamera, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("拍照 $photoCount/$limit", maxLines = 1)
                     }
-                    if (photoCount > 0) {
+                    FilledTonalButton(
+                        onClick = { onRecordVideo?.invoke() },
+                        enabled = onRecordVideo != null && !mediaBusy && videoCount < videoLimit,
+                        contentPadding = PaddingValues(horizontal = 4.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Outlined.Videocam, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("录像 $videoCount/$videoLimit", maxLines = 1)
+                    }
+                    if (hasMedia) {
                         FilledTonalIconButton(
-                            onClick = onViewPhotos,
-                            enabled = !photoBusy
+                            onClick = onViewMedia,
+                            enabled = !mediaBusy
                         ) {
                             Icon(
                                 Icons.Outlined.PhotoLibrary,
-                                contentDescription = "查看和删除已拍照片",
+                                contentDescription = "查看和删除照片与视频",
                                 modifier = Modifier.size(20.dp)
                             )
                         }
                     }
                 }
             }
+            videoProgress()
         }
     }
 }
@@ -436,7 +446,7 @@ private fun LastSessionRow(
 @Composable
 private fun TimerActionGroup(
     isRunning: Boolean,
-    photoBusy: Boolean,
+    mediaBusy: Boolean,
     onToggleRun: () -> Unit,
     onStop: () -> Unit,
     onReset: () -> Unit,
@@ -472,7 +482,7 @@ private fun TimerActionGroup(
     ) {
         ToggleButton(
             checked = false,
-            enabled = !photoBusy,
+            enabled = !mediaBusy,
             onCheckedChange = { onReset() },
             modifier = Modifier.height(actionHeight),
             shapes = ButtonGroupDefaults.connectedLeadingButtonShapes(
@@ -505,7 +515,7 @@ private fun TimerActionGroup(
         }
         ToggleButton(
             checked = false,
-            enabled = !photoBusy,
+            enabled = !mediaBusy,
             onCheckedChange = { onStop() },
             modifier = Modifier.height(actionHeight),
             shapes = ButtonGroupDefaults.connectedTrailingButtonShapes(

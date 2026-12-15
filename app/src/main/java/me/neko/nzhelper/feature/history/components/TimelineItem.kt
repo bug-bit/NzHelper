@@ -51,7 +51,7 @@ import me.neko.nzhelper.core.model.SessionMode
 import me.neko.nzhelper.core.model.allTagIds
 import me.neko.nzhelper.core.model.sessionMode
 import me.neko.nzhelper.core.util.formatTime
-import me.neko.nzhelper.ui.component.photo.PhotoStrip
+import me.neko.nzhelper.ui.component.photo.MediaStrip
 import me.neko.nzhelper.ui.component.setting.SettingsCornerRadius
 import me.neko.nzhelper.ui.component.tag.TagChip
 import java.time.LocalDate
@@ -69,7 +69,7 @@ fun TimelineItem(
     isLast: Boolean,
     onClick: (() -> Unit)? = null,
     onDelete: (() -> Unit)? = null,
-    onPhotoClick: ((Int) -> Unit)? = null
+    onMediaClick: ((Int) -> Unit)? = null
 ) {
     val primary = MaterialTheme.colorScheme.primary
     val onSurface = MaterialTheme.colorScheme.onSurface
@@ -293,11 +293,12 @@ fun TimelineItem(
                 }
             }
 
-            if (session.photos.isNotEmpty()) {
+            if (session.photos.isNotEmpty() || session.videos.isNotEmpty()) {
                 Spacer(Modifier.height(6.dp))
-                PhotoStrip(
+                MediaStrip(
                     photos = session.photos,
-                    onPhotoClick = { index -> onPhotoClick?.invoke(index) },
+                    videos = session.videos,
+                    onMediaClick = { index -> onMediaClick?.invoke(index) },
                     thumbnailSize = 64.dp,
                     spacing = 6.dp
                 )

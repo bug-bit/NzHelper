@@ -87,6 +87,7 @@ import me.neko.nzhelper.core.datastore.resolveTags
 import me.neko.nzhelper.core.model.Session
 import me.neko.nzhelper.core.model.SessionMode
 import me.neko.nzhelper.core.model.SessionPhoto
+import me.neko.nzhelper.core.model.SessionVideo
 import me.neko.nzhelper.core.service.TimerPhotoDraft
 import me.neko.nzhelper.core.service.TimerService
 import me.neko.nzhelper.core.util.SessionPhotoManager
@@ -100,7 +101,10 @@ import me.neko.nzhelper.feature.home.components.TimerCard
 import me.neko.nzhelper.navigation.floatingBarContentBottomInset
 import me.neko.nzhelper.NzApplication
 import me.neko.nzhelper.ui.component.dialog.CustomAppAlertDialog
-import me.neko.nzhelper.ui.component.photo.PhotoViewerDialog
+import me.neko.nzhelper.ui.component.photo.MediaViewerDialog
+import me.neko.nzhelper.ui.component.photo.SessionMedia
+import me.neko.nzhelper.ui.component.photo.VideoImportProgress
+import me.neko.nzhelper.ui.component.photo.rememberVideoImport
 
 @OptIn(
     ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class,
@@ -110,7 +114,7 @@ import me.neko.nzhelper.ui.component.photo.PhotoViewerDialog
 fun HomeScreen(
     isActive: Boolean = false,
     stopRequestId: Int = 0,
-    onOpenAddRecord: (AddRecordFlow, Int, List<SessionPhoto>) -> Unit = { _, _, _ -> },
+    onOpenAddRecord: (AddRecordFlow, Int, List<SessionPhoto>, List<SessionVideo>) -> Unit = { _, _, _, _ -> },
     onOpenHistory: () -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -123,7 +127,18 @@ fun HomeScreen(
     val connection = remember {
         object : ServiceConnection {
             override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
-                timerService = (binder as TimerService.LocalBinder).getService()
+                val service = (binder as TimerService.LocalBinder).getService()
+                timerService = service
+                // 录像期间页面可能重建，重新绑定时不要自动恢复已暂停的计时。
+                if (service.captureSession.id == null &&
+                    context.getSharedPreferences("settings_prefs", Context.MODE_PRIVATE)
+                        .getBoolean("auto_start_timer", false)
+                ) {
+                    ContextCompat.startForegroundService(
+                        context,
+                        Intent(context, TimerService::class.java).apply { action = TimerService.ACTION_START }
+                    )
+                }
             }
 
             override fun onServiceDisconnected(name: ComponentName?) {
@@ -132,17 +147,8 @@ fun HomeScreen(
         }
     }
 
-    // 启动并绑定服务
+    // 绑定后根据当前计时状态决定是否自动启动。
     LaunchedEffect(Unit) {
-        val autoStart = context.getSharedPreferences("settings_prefs", Context.MODE_PRIVATE)
-            .getBoolean("auto_start_timer", false)
-
-        if (autoStart) {
-            ContextCompat.startForegroundService(
-                context,
-                serviceIntent.apply { action = TimerService.ACTION_START }
-            )
-        }
         context.bindService(serviceIntent, connection, Context.BIND_AUTO_CREATE)
     }
     DisposableEffect(Unit) {
@@ -156,7 +162,7 @@ fun HomeScreen(
 
     val photoState by timerService?.photoState?.collectAsState()
         ?: remember { mutableStateOf(TimerPhotoDraft.State()) }
-    var showPhotos by remember(timerService, isActive) { mutableStateOf(false) }
+    var showMedia by remember(timerService, isActive) { mutableStateOf(false) }
     val hasCamera = remember(context) { SessionPhotoManager.hasCameraApp(context) }
     val takePhoto: (() -> Unit)? = timerService?.takeIf { hasCamera }?.let { service ->
         val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) {
@@ -173,6 +179,9 @@ fun HomeScreen(
         }
         ::launchCamera
     }
+
+    val videoImport = rememberVideoImport(timerService?.videoImportTask, timerService?.captureSession)
+    val mediaBusy = photoState.busy || videoImport.busy
 
     var showConfirmDialog by remember { mutableStateOf(false) }
     var showResetConfirmDialog by remember { mutableStateOf(false) }
@@ -355,9 +364,12 @@ fun HomeScreen(
                         elapsedSeconds = elapsedSeconds,
                         isRunning = isServiceRunning,
                         photoCount = photoState.photos.size,
-                        photoBusy = photoState.busy,
+                        videoCount = photoState.videos.size,
+                        mediaBusy = mediaBusy,
+                        onRecordVideo = videoImport.record.takeIf { timerService != null },
+                        videoProgress = { VideoImportProgress(videoImport) },
                         onTakePhoto = takePhoto,
-                        onViewPhotos = { showPhotos = true },
+                        onViewMedia = { showMedia = true },
                         latestInfo = latestInfo,
                         isLoading = isLoading,
                         floatingEnabled = floatingTimerEnabled,
@@ -397,7 +409,7 @@ fun HomeScreen(
                 }
                 item {
                     FilledTonalButton(
-                        onClick = { onOpenAddRecord(AddRecordFlow.MANUAL, 0, emptyList()) },
+                        onClick = { onOpenAddRecord(AddRecordFlow.MANUAL, 0, emptyList(), emptyList()) },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(56.dp),
@@ -485,16 +497,22 @@ fun HomeScreen(
         )
     }
 
-    if (showPhotos && isActive && photoState.photos.isNotEmpty()) {
-        PhotoViewerDialog(
+    if (showMedia && isActive) {
+        MediaViewerDialog(
             photos = photoState.photos,
-            initialIndex = photoState.photos.lastIndex,
-            onDismiss = { showPhotos = false },
-            onDelete = { photo -> timerService?.removePhoto(photo.id) }
+            videos = photoState.videos,
+            initialIndex = photoState.photos.size + photoState.videos.size - 1,
+            onDismiss = { showMedia = false },
+            onDelete = { item ->
+                when (item) {
+                    is SessionMedia.Photo -> timerService?.removePhoto(item.photo.id)
+                    is SessionMedia.Video -> timerService?.removeVideo(item.video.id)
+                }
+            }
         )
     }
 
-    if (showConfirmDialog && !photoState.busy) {
+    if (showConfirmDialog && !mediaBusy && isActive) {
         ConfirmStopDialog(
             onDismiss = { showConfirmDialog = false },
             onConfirm = {
@@ -502,14 +520,15 @@ fun HomeScreen(
                 context.startService(serviceIntent.apply {
                     action = TimerService.ACTION_PAUSE
                 })
-                onOpenAddRecord(AddRecordFlow.TIMER, elapsedSeconds, photoState.photos)
+                onOpenAddRecord(AddRecordFlow.TIMER, elapsedSeconds, photoState.photos, photoState.videos)
             }
         )
     }
 
-    if (showResetConfirmDialog) {
+    if (showResetConfirmDialog && !mediaBusy && isActive) {
         ConfirmResetDialog(
             photoCount = photoState.photos.size,
+            videoCount = photoState.videos.size,
             onDismiss = { showResetConfirmDialog = false },
             onConfirm = {
                 showResetConfirmDialog = false

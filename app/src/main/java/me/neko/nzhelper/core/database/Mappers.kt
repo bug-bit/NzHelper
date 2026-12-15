@@ -7,6 +7,7 @@ import me.neko.nzhelper.core.database.entity.SessionEntity
 import me.neko.nzhelper.core.model.RecycleBinItem
 import me.neko.nzhelper.core.model.Session
 import me.neko.nzhelper.core.model.SessionPhoto
+import me.neko.nzhelper.core.model.SessionVideo
 import me.neko.nzhelper.core.model.TagDef
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
@@ -15,6 +16,7 @@ internal object Mappers {
 
     private val stringListType = object : TypeToken<List<String>>() {}.type
     private val tagDefListType = object : TypeToken<List<TagDef>>() {}.type
+    private val videoListType = object : TypeToken<List<SessionVideo>>() {}.type
     private val photoListType = object : TypeToken<List<SessionPhoto>>() {}.type
 
     fun sessionToEntity(s: Session, gson: Gson): SessionEntity = SessionEntity(
@@ -43,7 +45,8 @@ internal object Mappers {
         watchedMovie = s.watchedMovie,
         mood = s.mood,
         props = s.props,
-        photosJson = gson.toJson(s.photos, photoListType)
+        photosJson = gson.toJson(s.photos, photoListType),
+        videosJson = gson.toJson(s.videos, videoListType)
     )
 
     fun entityToSession(e: SessionEntity, gson: Gson): Session = Session(
@@ -72,6 +75,7 @@ internal object Mappers {
         watchedMovie = e.watchedMovie,
         mood = e.mood,
         props = e.props,
+        videos = gson.fromJson<List<SessionVideo>>(e.videosJson, videoListType).orEmpty(),
         photos = gson.fromJson<List<SessionPhoto>>(e.photosJson, photoListType) ?: emptyList()
     ).normalized()
 

@@ -1,6 +1,7 @@
 package me.neko.nzhelper.core.database
 
 import android.content.Context
+import androidx.room.withTransaction
 import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -10,6 +11,7 @@ import me.neko.nzhelper.core.datastore.TagSettings
 import me.neko.nzhelper.core.model.RecycleBinItem
 import me.neko.nzhelper.core.model.Session
 import me.neko.nzhelper.core.util.SessionPhotoManager
+import me.neko.nzhelper.core.util.SessionVideoManager
 
 object RecycleRepository {
 
@@ -40,9 +42,11 @@ object RecycleRepository {
 
     internal suspend fun saveRecycleBin(context: Context, items: List<RecycleBinItem>) =
         withContext(Dispatchers.IO) {
-            val dao = dao(context)
-            dao.deleteAll()
-            dao.upsertAll(items.map { Mappers.itemToEntity(it, gson) })
+            val db = AppDatabase.get(context)
+            db.withTransaction {
+                db.recycleBinDao().deleteAll()
+                db.recycleBinDao().upsertAll(items.map { Mappers.itemToEntity(it, gson) })
+            }
         }
 
     suspend fun loadRecycleBin(context: Context): List<RecycleBinItem> =
@@ -53,71 +57,80 @@ object RecycleRepository {
             }
         }
 
-    suspend fun moveAllToRecycleBin(context: Context) = withContext(Dispatchers.IO) {
-        val currentSessions = SessionRepository.loadSessions(context)
-        if (currentSessions.isEmpty()) return@withContext
-        val currentRecycleBin = dao(context).getAll().map { Mappers.entityToItem(it, gson) }
-        val now = System.currentTimeMillis()
-        val newItems = currentSessions.map { RecycleBinItem(session = it, deletedTimestamp = now) }
-        val merged = (currentRecycleBin + newItems).distinctBy { Mappers.sessionKey(it.session) }
-        val dao = dao(context)
-        dao.deleteAll()
-        dao.upsertAll(merged.map { Mappers.itemToEntity(it, gson) })
-        SessionRepository.saveSessions(context, emptyList())
-    }
+    suspend fun moveAllToRecycleBin(context: Context) = moveToRecycleBin(context, null)
 
     suspend fun moveSessionsToRecycleBin(context: Context, sessionsToMove: List<Session>) =
-        withContext(Dispatchers.IO) {
-            if (sessionsToMove.isEmpty()) return@withContext
-            val currentSessions = SessionRepository.loadSessions(context)
-            val timestampsToMove = sessionsToMove.map { Mappers.sessionKey(it) }.toSet()
-            val remaining = currentSessions.filter { Mappers.sessionKey(it) !in timestampsToMove }
+        moveToRecycleBin(context, sessionsToMove.mapTo(mutableSetOf(), Mappers::sessionKey))
 
-            val currentRecycleBin = dao(context).getAll().map { Mappers.entityToItem(it, gson) }
+    private suspend fun moveToRecycleBin(context: Context, keys: Set<String>?) = withContext(Dispatchers.IO) {
+        val db = AppDatabase.get(context)
+        val changed = db.withTransaction {
+            val sessions = db.sessionDao().getAll().filter { keys == null || it.timestampIso in keys }
+            if (sessions.isEmpty()) return@withTransaction false
             val now = System.currentTimeMillis()
-            val newItems =
-                sessionsToMove.map { RecycleBinItem(session = it, deletedTimestamp = now) }
-            val merged = (currentRecycleBin + newItems).distinctBy { Mappers.sessionKey(it.session) }
-
-            val dao = dao(context)
-            dao.deleteAll()
-            dao.upsertAll(merged.map { Mappers.itemToEntity(it, gson) })
-            SessionRepository.saveSessions(context, remaining)
+            val items = sessions.map {
+                RecycleBinItem(Mappers.entityToSession(it, gson), now)
+            }
+            db.recycleBinDao().upsertAll(items.map { Mappers.itemToEntity(it, gson) })
+            sessions.map { it.timestampIso }.chunked(900).forEach { db.sessionDao().deleteByKeys(it) }
+            true
         }
+        if (changed) notifyChanged(context)
+    }
 
     suspend fun restoreFromRecycleBin(context: Context, itemsToRestore: List<RecycleBinItem>) =
         withContext(Dispatchers.IO) {
-            if (itemsToRestore.isEmpty()) return@withContext
-            val currentSessions = SessionRepository.loadSessions(context)
-
-            val sessionsToRestore = itemsToRestore.map { it.session }
-            val timestampsToRestore = sessionsToRestore.map { Mappers.sessionKey(it) }.toSet()
-
-            val mergedSessions = (currentSessions + sessionsToRestore)
-                .distinctBy { Mappers.sessionKey(it) }
-
-            dao(context).deleteBySessionKeys(timestampsToRestore.toList())
-            SessionRepository.saveSessions(context, mergedSessions)
+            if (itemsToRestore.isEmpty()) return@withContext 0
+            val keys = itemsToRestore.mapTo(mutableSetOf()) {
+                Mappers.sessionKey(it.session) to it.deletedTimestamp
+            }
+            val db = AppDatabase.get(context)
+            val changed = db.withTransaction {
+                val active = db.sessionDao().getAll().mapTo(mutableSetOf()) { it.timestampIso }
+                // Preserve both records if a new entry already uses the same timestamp.
+                val selected = db.recycleBinDao().getAll().filter {
+                    (it.sessionTimestampIso to it.deletedTimestamp) in keys && active.add(it.sessionTimestampIso)
+                }
+                if (selected.isEmpty()) return@withTransaction 0
+                val restored = selected.map {
+                    val session = TagSettings.migrateLegacySession(context, Mappers.entityToItem(it, gson).session)
+                    Mappers.sessionToEntity(session, gson)
+                }
+                db.sessionDao().upsertAll(restored)
+                selected.map { it.id }.chunked(900).forEach { db.recycleBinDao().deleteByIds(it) }
+                selected.size
+            }
+            if (changed > 0) notifyChanged(context)
+            changed
         }
+
+    private suspend fun notifyChanged(context: Context) {
+        SessionRepository.notifyDataChanged()
+        BackupRepository.autoBackupIfNeeded(context)
+    }
 
     suspend fun deleteFromRecycleBin(context: Context, itemsToDelete: List<RecycleBinItem>) =
         withContext(Dispatchers.IO) {
             if (itemsToDelete.isEmpty()) return@withContext
-            val keys = itemsToDelete.map { Mappers.sessionKey(it.session) }
-            dao(context).deleteBySessionKeys(keys)
-            SessionPhotoManager.deleteUnreferencedPhotos(
-                context,
-                itemsToDelete.flatMap { item -> item.session.photos.map { it.id } }
-            )
+            val db = AppDatabase.get(context)
+            val selection = itemsToDelete.mapTo(mutableSetOf()) {
+                Mappers.sessionKey(it.session) to it.deletedTimestamp
+            }
+            val removed = db.withTransaction {
+                val rows = db.recycleBinDao().getAll().filter {
+                    (it.sessionTimestampIso to it.deletedTimestamp) in selection
+                }
+                rows.map { it.id }.chunked(900).forEach { db.recycleBinDao().deleteByIds(it) }
+                rows.map { Mappers.entityToItem(it, gson) }
+            }
+            discardUnusedMedia(context, removed)
         }
 
     suspend fun clearRecycleBin(context: Context) = withContext(Dispatchers.IO) {
-        val items = dao(context).getAll().map { Mappers.entityToItem(it, gson) }
-        dao(context).deleteAll()
-        SessionPhotoManager.deleteUnreferencedPhotos(
-            context,
-            items.flatMap { item -> item.session.photos.map { it.id } }
-        )
+        val items = AppDatabase.get(context).withTransaction {
+            dao(context).getAll().map { Mappers.entityToItem(it, gson) }.also { dao(context).deleteAll() }
+        }
+        discardUnusedMedia(context, items)
     }
 
     suspend fun cleanExpiredRecycleBinItems(context: Context) = withContext(Dispatchers.IO) {
@@ -128,10 +141,15 @@ object RecycleRepository {
             .map { Mappers.entityToItem(it, gson) }
             .filter { it.deletedTimestamp < cutoff }
         if (expired.isEmpty()) return@withContext
-        dao(context).deleteBySessionKeys(expired.map { Mappers.sessionKey(it.session) })
+        deleteFromRecycleBin(context, expired)
+    }
+
+    private suspend fun discardUnusedMedia(context: Context, items: List<RecycleBinItem>) {
         SessionPhotoManager.deleteUnreferencedPhotos(
-            context,
-            expired.flatMap { item -> item.session.photos.map { it.id } }
+            context, items.flatMap { item -> item.session.photos.map { it.id } }
+        )
+        SessionVideoManager.deleteUnreferencedVideos(
+            context, items.flatMap { item -> item.session.videos.map { it.id } }
         )
     }
 }

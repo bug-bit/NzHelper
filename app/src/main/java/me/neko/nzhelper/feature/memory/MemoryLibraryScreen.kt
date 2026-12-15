@@ -47,10 +47,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import me.neko.nzhelper.core.database.SessionRepository
 import me.neko.nzhelper.core.model.Session
-import me.neko.nzhelper.core.model.SessionPhoto
-import me.neko.nzhelper.core.util.SessionPhotoManager
-import me.neko.nzhelper.ui.component.photo.PhotoThumbnail
-import me.neko.nzhelper.ui.component.photo.PhotoViewerDialog
+import me.neko.nzhelper.ui.component.photo.MediaThumbnail
+import me.neko.nzhelper.ui.component.photo.SessionMedia
+import me.neko.nzhelper.ui.component.photo.sessionMedia
+import me.neko.nzhelper.ui.component.photo.MediaViewerDialog
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
@@ -58,7 +58,7 @@ import java.util.Locale
 
 private data class MemoryCell(
     val session: Session,
-    val photo: SessionPhoto,
+    val media: SessionMedia,
     val indexInSession: Int
 )
 
@@ -66,7 +66,6 @@ private data class MemoryDay(
     val date: LocalDate,
     val isToday: Boolean,
     val label: String,
-    val photoCount: Int,
     val cells: List<MemoryCell>
 )
 
@@ -84,22 +83,21 @@ fun MemoryLibraryScreen(onBack: () -> Unit) {
         val today = LocalDate.now()
         val grouped = LinkedHashMap<LocalDate, MutableList<Session>>()
         SessionRepository.loadSessions(context)
-            .filter { it.photos.isNotEmpty() }
+            .filter { it.photos.isNotEmpty() || it.videos.isNotEmpty() }
             .sortedByDescending { it.timestamp }
             .forEach { session ->
                 grouped.getOrPut(session.timestamp.toLocalDate()) { mutableListOf() } += session
             }
         days = grouped.map { (date, sessions) ->
             val cells = sessions.flatMap { session ->
-                session.photos.mapIndexed { index, photo ->
-                    MemoryCell(session, photo, index)
+                sessionMedia(session.photos, session.videos).mapIndexed { index, media ->
+                    MemoryCell(session, media, index)
                 }
             }
             MemoryDay(
                 date = date,
                 isToday = date == today,
                 label = dayLabel(date, today),
-                photoCount = cells.size,
                 cells = cells
             )
         }
@@ -166,18 +164,16 @@ fun MemoryLibraryScreen(onBack: () -> Unit) {
                     ) {
                         MemoryDayHeader(day)
                     }
-                    items(day.cells, key = { it.photo.id }) { cell ->
-                        PhotoThumbnail(
-                            photoId = cell.photo.id,
+                    items(day.cells, key = { "${it.session.timestamp}-${it.media.key}" }) { cell ->
+                        MediaThumbnail(
+                            media = cell.media,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .aspectRatio(1f),
                             cornerRadius = 4.dp,
                             onClick = {
-                                if (SessionPhotoManager.photoFile(context, cell.photo.id).exists()) {
-                                    previewSession = cell.session
-                                    previewIndex = cell.indexInSession
-                                }
+                                previewSession = cell.session
+                                previewIndex = cell.indexInSession
                             }
                         )
                     }
@@ -187,8 +183,9 @@ fun MemoryLibraryScreen(onBack: () -> Unit) {
     }
 
     previewSession?.let { session ->
-        PhotoViewerDialog(
+        MediaViewerDialog(
             photos = session.photos,
+            videos = session.videos,
             initialIndex = previewIndex,
             onDismiss = { previewSession = null }
         )
@@ -198,7 +195,7 @@ fun MemoryLibraryScreen(onBack: () -> Unit) {
 @Composable
 private fun MemoryDayHeader(day: MemoryDay) {
     Text(
-        text = "${day.label} · ${day.photoCount} 张",
+        text = "${day.label} · ${day.cells.size} 项",
         style = MaterialTheme.typography.titleSmall,
         fontWeight = FontWeight.Normal,
         color = if (day.isToday) {
@@ -228,7 +225,7 @@ private fun MemoryLibraryEmptyState(modifier: Modifier = Modifier) {
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                "记录结束时添加图片，就会出现在这里",
+                "添加到记录的照片和视频会出现在这里",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f)
             )

@@ -1,6 +1,7 @@
 package me.neko.nzhelper.feature.addrecord.components
 
 import androidx.compose.runtime.Composable
+import me.neko.nzhelper.ui.component.photo.mediaCountText
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 import me.neko.nzhelper.core.datastore.TagSettings
@@ -177,10 +178,10 @@ internal fun SummaryPage(
                 }
             }
         }
-        if (formState.photos.isNotEmpty()) {
+        if (formState.photos.isNotEmpty() || formState.videos.isNotEmpty()) {
             item {
                 SettingsSection {
-                    SummaryRow("记忆", "${formState.photos.size} 张")
+                    SummaryRow("记忆", mediaCountText(formState.photos.size, formState.videos.size))
                 }
             }
         }

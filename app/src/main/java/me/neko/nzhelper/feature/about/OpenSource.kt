@@ -136,6 +136,8 @@ private fun getLicenseShort(type: LicenseType): String =
         LicenseType.Apache2 -> "Apache 2.0"
         LicenseType.MIT -> "MIT"
         LicenseType.GPL3 -> "GPL 3.0"
+        LicenseType.LGPL3 -> "LGPL 3.0"
+        LicenseType.BSD3 -> "BSD 3-Clause"
     }
 
 private val licenseList = listOf(
@@ -267,6 +269,36 @@ private val licenseList = listOf(
     ),
     LicenseItem(
         "Google",
+        "Media3 ExoPlayer / Transformer",
+        "https://github.com/androidx/media",
+        LicenseType.Apache2
+    ),
+    LicenseItem(
+        "Google",
+        "Tink",
+        "https://github.com/tink-crypto/tink-java",
+        LicenseType.Apache2
+    ),
+    LicenseItem(
+        "FFmpegKit Maintained",
+        "FFmpegKit Min 8.1.9",
+        "https://github.com/ffmpegkit-maintained/ffmpeg/tree/v8.1.9-lts-android/android-8.1-lts",
+        LicenseType.LGPL3
+    ),
+    LicenseItem(
+        "FFmpeg",
+        "FFmpeg 8.1.3",
+        "https://github.com/FFmpeg/FFmpeg/tree/n8.1.3",
+        LicenseType.LGPL3
+    ),
+    LicenseItem(
+        "Taner Sener",
+        "Smart Exception",
+        "https://github.com/tanersener/smart-exception",
+        LicenseType.BSD3
+    ),
+    LicenseItem(
+        "Google",
         "WorkManager",
         "https://developer.android.com/jetpack/androidx/releases/work",
         LicenseType.Apache2
@@ -301,7 +333,9 @@ data class LicenseItem(
 enum class LicenseType {
     Apache2,
     MIT,
-    GPL3
+    GPL3,
+    LGPL3,
+    BSD3
 }
 
 @Preview(showBackground = true)

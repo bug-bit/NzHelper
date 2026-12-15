@@ -12,4 +12,7 @@
     <cache-path
         name="camera_shots"
         path="camera_shots/" />
+    <cache-path
+        name="video_capture"
+        path="video_capture/" />
 </paths>

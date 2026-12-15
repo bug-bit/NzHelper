@@ -38,6 +38,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberTopAppBarState
 import androidx.compose.runtime.Composable
+import me.neko.nzhelper.ui.component.photo.MediaStrip
+import me.neko.nzhelper.ui.component.photo.MediaViewerDialog
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -89,6 +91,24 @@ fun RecycleBinScreen(
         recycleBinItems.addAll(loaded)
     }
 
+    fun restore(items: List<RecycleBinItem>) {
+        scope.launch {
+            val message = try {
+                val count = RecycleRepository.restoreFromRecycleBin(context, items)
+                val remaining = RecycleRepository.loadRecycleBin(context)
+                recycleBinItems.clear()
+                recycleBinItems.addAll(remaining)
+                if (count == items.size) "已恢复 $count 条记录"
+                else "已恢复 $count 条记录，同一时间已有记录的项目保留在回收站"
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                "恢复失败，请检查可用空间后重试"
+            }
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        }
+    }
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.surfaceContainer,
         topBar = {
@@ -102,18 +122,7 @@ fun RecycleBinScreen(
                 scrollBehavior = scrollBehavior,
                 actions = {
                     if (recycleBinItems.isNotEmpty()) {
-                        TextButton(onClick = {
-                            scope.launch {
-                                RecycleRepository.restoreFromRecycleBin(
-                                    context,
-                                    recycleBinItems.toList()
-                                )
-                                val count = recycleBinItems.size
-                                recycleBinItems.clear()
-                                Toast.makeText(context, "已恢复 $count 条记录", Toast.LENGTH_SHORT)
-                                    .show()
-                            }
-                        }) { Text("全部恢复") }
+                        TextButton(onClick = { restore(recycleBinItems.toList()) }) { Text("全部恢复") }
                         IconButton(onClick = { showEmptyDialog = true }) {
                             Icon(
                                 Icons.Outlined.DeleteForever,
@@ -167,17 +176,11 @@ fun RecycleBinScreen(
                 ),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(recycleBinItems.toList(), key = { it.session.timestamp.toString() }) { item ->
+                items(recycleBinItems.toList(), key = { "${it.session.timestamp}/${it.deletedTimestamp}" }) { item ->
                     RecycleBinSessionCard(
                         item = item,
                         autoCleanEnabled = autoCleanEnabled,
-                        onRestore = {
-                            scope.launch {
-                                RecycleRepository.restoreFromRecycleBin(context, listOf(item))
-                                recycleBinItems.remove(item)
-                                Toast.makeText(context, "已恢复", Toast.LENGTH_SHORT).show()
-                            }
-                        },
+                        onRestore = { restore(listOf(item)) },
                         onDelete = { showDeleteItemDialog = item }
                     )
                 }
@@ -316,6 +319,24 @@ private fun RecycleBinSessionCard(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                if (item.session.photos.isNotEmpty() || item.session.videos.isNotEmpty()) {
+                    var previewIndex by remember { mutableStateOf<Int?>(null) }
+                    Spacer(Modifier.height(6.dp))
+                    MediaStrip(
+                        photos = item.session.photos,
+                        videos = item.session.videos,
+                        onMediaClick = { previewIndex = it },
+                        thumbnailSize = 64.dp
+                    )
+                    previewIndex?.let { index ->
+                        MediaViewerDialog(
+                            photos = item.session.photos,
+                            videos = item.session.videos,
+                            initialIndex = index,
+                            onDismiss = { previewIndex = null }
+                        )
+                    }
+                }
                 if (item.session.remark.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(2.dp))
                     Text(

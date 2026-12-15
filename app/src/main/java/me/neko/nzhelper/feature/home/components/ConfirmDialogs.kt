@@ -17,6 +17,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
+import me.neko.nzhelper.ui.component.photo.mediaCountText
 
 @Composable
 fun ConfirmStopDialog(
@@ -61,6 +62,7 @@ fun ConfirmStopDialog(
 @Composable
 fun ConfirmResetDialog(
     photoCount: Int,
+    videoCount: Int,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit
 ) {
@@ -83,8 +85,10 @@ fun ConfirmResetDialog(
         },
         text = {
             Text(
-                if (photoCount > 0) "重置将清零当前时间，并删除本次拍摄的 $photoCount 张照片，且无法恢复。"
-                else "重置将清零当前时间，且无法恢复。",
+                if (photoCount + videoCount > 0) {
+                    val items = mediaCountText(photoCount, videoCount)
+                    "重置将清零当前时间，并删除本次拍摄的 $items，且无法恢复。"
+                } else "重置将清零当前时间，且无法恢复。",
                 textAlign = TextAlign.Center
             )
         },

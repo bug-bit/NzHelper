@@ -78,6 +78,12 @@ class SafFolder(
         return Entry(DocumentsContract.getDocumentId(created), name, false)
     }
 
+    fun openInput(entry: Entry) =
+        checkNotNull(resolver().openInputStream(documentUri(entry.docId)))
+
+    fun openOutput(entry: Entry) =
+        checkNotNull(resolver().openOutputStream(documentUri(entry.docId), "wt"))
+
     fun readBytes(entry: Entry): ByteArray? = runCatching {
         resolver().openInputStream(documentUri(entry.docId))?.use { it.readBytes() }
     }.getOrNull()

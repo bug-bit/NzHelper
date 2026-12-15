@@ -46,7 +46,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -81,11 +83,15 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import me.neko.nzhelper.core.model.SessionPhoto
+import me.neko.nzhelper.core.model.SessionVideo
 import me.neko.nzhelper.core.util.SessionPhotoManager
 import me.neko.nzhelper.ui.component.dialog.CustomAppAlertDialog
 
@@ -233,7 +239,7 @@ private fun AddPhotoTile(
     ) {
         Icon(
             Icons.Outlined.AddPhotoAlternate,
-            contentDescription = "添加图片",
+            contentDescription = "添加照片或视频",
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.size(28.dp)
         )
@@ -243,14 +249,16 @@ private fun AddPhotoTile(
 private val STRIP_FADE_WIDTH = 28.dp
 
 @Composable
-fun PhotoStrip(
+internal fun MediaStrip(
     photos: List<SessionPhoto>,
-    onPhotoClick: (Int) -> Unit,
+    videos: List<SessionVideo>,
+    onMediaClick: (Int) -> Unit,
     modifier: Modifier = Modifier,
     thumbnailSize: Dp = 72.dp,
     spacing: Dp = 8.dp
 ) {
-    if (photos.isEmpty()) return
+    val media = remember(photos, videos) { sessionMedia(photos, videos) }
+    if (media.isEmpty()) return
     val listState = rememberLazyListState()
     val canScrollBackward by remember {
         derivedStateOf { listState.canScrollBackward }
@@ -300,37 +308,46 @@ fun PhotoStrip(
         contentPadding = PaddingValues(horizontal = 0.dp),
         horizontalArrangement = Arrangement.spacedBy(spacing)
     ) {
-        itemsIndexed(photos, key = { _, photo -> photo.id }) { index, photo ->
-            PhotoThumbnail(
-                photoId = photo.id,
+        itemsIndexed(media, key = { _, item -> item.key }) { index, item ->
+            MediaThumbnail(
+                media = item,
                 modifier = Modifier.size(thumbnailSize),
-                maxDecodeSide = 384,
-                cornerRadius = 8.dp,
-                onClick = { onPhotoClick(index) }
+                onClick = { onMediaClick(index) }
             )
         }
     }
 }
 
 @Composable
-fun PhotoViewerDialog(
+internal fun MediaViewerDialog(
     photos: List<SessionPhoto>,
+    videos: List<SessionVideo>,
     initialIndex: Int,
     onDismiss: () -> Unit,
-    onDelete: ((SessionPhoto) -> Unit)? = null
+    onDelete: ((SessionMedia) -> Unit)? = null
 ) {
-    if (photos.isEmpty()) return
-    val startPage = initialIndex.coerceIn(0, photos.lastIndex)
-    val pagerState = rememberPagerState(initialPage = startPage) { photos.size }
-    val currentPage = pagerState.currentPage.coerceIn(0, photos.lastIndex)
-    val currentPhoto = photos[currentPage]
-    var pendingDeletion by remember(photos) { mutableStateOf<SessionPhoto?>(null) }
+    val media = remember(photos, videos) { sessionMedia(photos, videos) }
+    if (media.isEmpty()) return
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val dismiss by rememberUpdatedState(onDismiss)
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) dismiss()
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
+    val startPage = initialIndex.coerceIn(0, media.lastIndex)
+    val pagerState = rememberPagerState(initialPage = startPage) { media.size }
+    val currentPage = pagerState.currentPage.coerceIn(0, media.lastIndex)
+    val currentItem = media[currentPage]
+    var pendingDeletion by remember(media) { mutableStateOf<SessionMedia?>(null) }
     var zoomed by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val thumbListState = rememberLazyListState()
-    LaunchedEffect(currentPage, currentPhoto.id) {
+    LaunchedEffect(currentPage, currentItem.key) {
         zoomed = false
-        if (photos.size > 1) {
+        if (media.size > 1) {
             thumbListState.animateScrollToItem(currentPage)
         }
     }
@@ -342,16 +359,23 @@ fun PhotoViewerDialog(
             Box(modifier = Modifier.fillMaxSize()) {
                 HorizontalPager(
                     state = pagerState,
-                    key = { index -> photos[index].id },
+                    key = { index -> media[index].key },
                     modifier = Modifier.fillMaxSize(),
                     userScrollEnabled = !zoomed
                 ) { page ->
-                    ZoomablePhoto(
-                        photoId = photos[page].id,
-                        onZoomChanged = { isZoomed ->
-                            if (page == pagerState.currentPage) zoomed = isZoomed
+                    when (val item = media[page]) {
+                        is SessionMedia.Photo -> ZoomablePhoto(
+                            photoId = item.photo.id,
+                            onZoomChanged = { isZoomed ->
+                                if (page == pagerState.currentPage) zoomed = isZoomed
+                            }
+                        )
+                        is SessionMedia.Video -> if (
+                            page == currentPage && pendingDeletion == null
+                        ) {
+                            VideoPlayer(item.video)
                         }
-                    )
+                    }
                 }
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.94f),
@@ -374,7 +398,7 @@ fun PhotoViewerDialog(
                                 tint = MaterialTheme.colorScheme.onSurface
                             )
                         }
-                        if (photos.size > 1) {
+                        if (media.size > 1) {
                             Spacer(Modifier.width(4.dp))
                             LazyRow(
                                 state = thumbListState,
@@ -384,7 +408,7 @@ fun PhotoViewerDialog(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                itemsIndexed(photos, key = { _, photo -> photo.id }) { index, photo ->
+                                itemsIndexed(media, key = { _, item -> item.key }) { index, item ->
                                     val active = index == currentPage
                                     Box(
                                         modifier = Modifier
@@ -403,10 +427,10 @@ fun PhotoViewerDialog(
                                                 }
                                             )
                                     ) {
-                                        PhotoThumbnail(
-                                            photoId = photo.id,
+                                        MediaThumbnail(
+                                            media = item,
                                             modifier = Modifier.fillMaxSize(),
-                                            maxDecodeSide = 96,
+                                            compact = true,
                                             cornerRadius = 6.dp,
                                             onClick = {
                                                 scope.launch {
@@ -426,7 +450,7 @@ fun PhotoViewerDialog(
                             shape = CircleShape
                         ) {
                             Text(
-                                text = "${currentPage + 1}/${photos.size}",
+                                text = "${currentPage + 1}/${media.size}",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
@@ -434,12 +458,12 @@ fun PhotoViewerDialog(
                         }
                         if (onDelete != null) {
                             IconButton(
-                                onClick = { pendingDeletion = currentPhoto },
+                                onClick = { pendingDeletion = currentItem },
                                 enabled = !pagerState.isScrollInProgress
                             ) {
                                 Icon(
                                     Icons.Outlined.DeleteOutline,
-                                    contentDescription = "删除当前照片",
+                                    contentDescription = if (currentItem is SessionMedia.Video) "删除当前视频" else "删除当前照片",
                                     tint = MaterialTheme.colorScheme.error
                                 )
                             }
@@ -449,18 +473,18 @@ fun PhotoViewerDialog(
             }
         }
         if (onDelete != null) {
-            pendingDeletion?.let { photo ->
+            pendingDeletion?.let { item ->
                 CustomAppAlertDialog(
                     onDismissRequest = { pendingDeletion = null },
                     iconVector = Icons.Outlined.DeleteOutline,
-                    title = "删除这张照片？",
+                    title = if (item is SessionMedia.Video) "删除这个视频？" else "删除这张照片？",
                     message = "删除后无法恢复。",
                     confirmText = "删除",
                     confirmIcon = Icons.Outlined.DeleteOutline,
                     dismissText = "取消",
                     onConfirm = {
-                        if (photos.size == 1) onDismiss()
-                        onDelete(photo)
+                        if (media.size == 1) onDismiss()
+                        onDelete(item)
                     }
                 )
             }

@@ -46,8 +46,8 @@ import me.neko.nzhelper.core.model.SessionMode
 import me.neko.nzhelper.core.model.allTagIds
 import me.neko.nzhelper.core.model.sessionMode
 import me.neko.nzhelper.core.util.formatTime
-import me.neko.nzhelper.ui.component.photo.PhotoStrip
-import me.neko.nzhelper.ui.component.photo.PhotoViewerDialog
+import me.neko.nzhelper.ui.component.photo.MediaStrip
+import me.neko.nzhelper.ui.component.photo.MediaViewerDialog
 import me.neko.nzhelper.ui.component.tag.TagChip
 import java.time.format.DateTimeFormatter
 
@@ -167,7 +167,7 @@ fun SessionDetailDialog(
                     }
                 }
 
-                if (session.photos.isNotEmpty()) {
+                if (session.photos.isNotEmpty() || session.videos.isNotEmpty()) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -181,9 +181,10 @@ fun SessionDetailDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Spacer(Modifier.height(8.dp))
-                        PhotoStrip(
+                        MediaStrip(
                             photos = session.photos,
-                            onPhotoClick = { viewerIndex = it },
+                            videos = session.videos,
+                            onMediaClick = { viewerIndex = it },
                             thumbnailSize = 72.dp
                         )
                     }
@@ -240,8 +241,9 @@ fun SessionDetailDialog(
     }
 
     viewerIndex?.let { index ->
-        PhotoViewerDialog(
+        MediaViewerDialog(
             photos = session.photos,
+            videos = session.videos,
             initialIndex = index,
             onDismiss = { viewerIndex = null }
         )
