@@ -55,7 +55,7 @@ internal fun CloudMediaSettings(endpoint: String) = key(endpoint) {
     val maintenance = observe(check = false)
     val cleanup = maintenance.firstOrNull { !it.state.isFinished } ?: WebDavBackupWorker.latest(maintenance)
     val checking = check != null && !check.state.isFinished
-    val locale = LocalConfiguration.current.locales[0] ?: Locale.getDefault()
+    val locale = LocalConfiguration.current.locales[0] ?: Locale.ROOT
 
     @Composable
     fun report(checkingMedia: Boolean, work: WorkInfo?): String? {
