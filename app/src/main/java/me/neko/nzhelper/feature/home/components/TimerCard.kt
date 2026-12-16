@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -31,6 +32,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.PhotoCamera
+import androidx.compose.material.icons.outlined.PhotoLibrary
+import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material.icons.outlined.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -41,6 +45,8 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -61,6 +67,8 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import me.neko.nzhelper.core.util.SessionPhotoManager
+import me.neko.nzhelper.core.util.SessionVideoManager
 import me.neko.nzhelper.core.util.formatTime
 import me.neko.nzhelper.feature.statistics.model.LatestSessionInfo
 import me.neko.nzhelper.ui.component.setting.TrailingArrowIcon
@@ -73,6 +81,13 @@ fun TimerCard(
     onToggleRun: () -> Unit,
     onStop: () -> Unit,
     onReset: () -> Unit,
+    photoCount: Int,
+    mediaBusy: Boolean,
+    onTakePhoto: (() -> Unit)?,
+    videoCount: Int,
+    onRecordVideo: (() -> Unit)?,
+    videoProgress: @Composable () -> Unit,
+    onViewMedia: () -> Unit,
     modifier: Modifier = Modifier,
     latestInfo: LatestSessionInfo? = null,
     isLoading: Boolean = false,
@@ -142,6 +157,7 @@ fun TimerCard(
 
             TimerActionGroup(
                 isRunning = isRunning,
+                mediaBusy = mediaBusy,
                 onToggleRun = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                     onToggleRun()
@@ -152,6 +168,52 @@ fun TimerCard(
                 },
                 onReset = onReset
             )
+
+            val hasMedia = photoCount > 0 || videoCount > 0
+            if (hasMedia || ((isRunning || isPaused) && (onTakePhoto != null || onRecordVideo != null))) {
+                val limit = SessionPhotoManager.MAX_PHOTOS_PER_SESSION
+                val videoLimit = SessionVideoManager.MAX_VIDEOS_PER_SESSION
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    FilledTonalButton(
+                        onClick = { onTakePhoto?.invoke() },
+                        enabled = onTakePhoto != null && !mediaBusy && photoCount < limit,
+                        contentPadding = PaddingValues(horizontal = 4.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Outlined.PhotoCamera, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("拍照 $photoCount/$limit", maxLines = 1)
+                    }
+                    FilledTonalButton(
+                        onClick = { onRecordVideo?.invoke() },
+                        enabled = onRecordVideo != null && !mediaBusy && videoCount < videoLimit,
+                        contentPadding = PaddingValues(horizontal = 4.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Outlined.Videocam, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("录像 $videoCount/$videoLimit", maxLines = 1)
+                    }
+                    if (hasMedia) {
+                        FilledTonalIconButton(
+                            onClick = onViewMedia,
+                            enabled = !mediaBusy
+                        ) {
+                            Icon(
+                                Icons.Outlined.PhotoLibrary,
+                                contentDescription = "查看和删除照片与视频",
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+            }
+            videoProgress()
         }
     }
 }
@@ -384,6 +446,7 @@ private fun LastSessionRow(
 @Composable
 private fun TimerActionGroup(
     isRunning: Boolean,
+    mediaBusy: Boolean,
     onToggleRun: () -> Unit,
     onStop: () -> Unit,
     onReset: () -> Unit,
@@ -419,6 +482,7 @@ private fun TimerActionGroup(
     ) {
         ToggleButton(
             checked = false,
+            enabled = !mediaBusy,
             onCheckedChange = { onReset() },
             modifier = Modifier.height(actionHeight),
             shapes = ButtonGroupDefaults.connectedLeadingButtonShapes(
@@ -451,6 +515,7 @@ private fun TimerActionGroup(
         }
         ToggleButton(
             checked = false,
+            enabled = !mediaBusy,
             onCheckedChange = { onStop() },
             modifier = Modifier.height(actionHeight),
             shapes = ButtonGroupDefaults.connectedTrailingButtonShapes(

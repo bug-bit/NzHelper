@@ -7,6 +7,18 @@
         domain="sharedpref"
         path="backup_pw_prefs.xml" />
     <exclude
+        domain="sharedpref"
+        path="video_backup_key.xml" />
+    <exclude
+        domain="sharedpref"
+        path="webdav_photo_registry.xml" />
+    <exclude
+        domain="sharedpref"
+        path="webdav_media_registry.xml" />
+    <exclude
+        domain="sharedpref"
+        path="webdav_media_reports.xml" />
+    <exclude
         domain="database"
         path="." />
 </full-backup-content>

@@ -32,10 +32,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import me.neko.nzhelper.core.database.BackupRepository
 import me.neko.nzhelper.ui.component.dialog.ConfirmDialog
 import me.neko.nzhelper.core.webdav.WebDavSettings
+import me.neko.nzhelper.core.worker.WebDavBackupWorker
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -57,9 +59,40 @@ fun WebDavSettingsDialog(
     var savedMsg by remember { mutableStateOf<String?>(null) }
 
     var showClearConfirmDialog by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+
+    fun persist(clear: Boolean) {
+        if (saving) return
+        saving = true
+        scope.launch {
+            try {
+                if (clear) {
+                    WebDavSettings.clear(context)
+                    url = ""
+                    username = ""
+                    password = ""
+                    remotePath = WebDavSettings.getRemotePath(context)
+                    autoBackup = false
+                    testResult = null
+                    savedMsg = "已清除配置"
+                } else {
+                    WebDavSettings.save(context, url, username, password, remotePath, autoBackup)
+                }
+                if (!autoBackup) WebDavBackupWorker.cancelAutomatic(context)
+                if (!clear) onDismiss()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                savedMsg = null
+                testResult = false to "配置保存失败，请重试"
+            } finally {
+                saving = false
+            }
+        }
+    }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!saving) onDismiss() },
         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
         icon = {
             Icon(
@@ -121,10 +154,10 @@ fun WebDavSettingsDialog(
                         modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.bodyLarge
                     )
-                    Switch(checked = autoBackup, onCheckedChange = { autoBackup = it })
+                    Switch(checked = autoBackup, onCheckedChange = { autoBackup = it }, enabled = !saving)
                 }
                 Text(
-                    "开启后每次保存记录都会自动上传到 WebDAV",
+                    "保存记录时会等待上传完成。视频需另开启「自动备份时包含视频」。",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -165,7 +198,7 @@ fun WebDavSettingsDialog(
                             testResult = r
                         }
                     },
-                    enabled = !testing,
+                    enabled = !testing && !saving,
                     modifier = Modifier.weight(1f),
                     shape = MaterialTheme.shapes.large
                 ) {
@@ -173,12 +206,8 @@ fun WebDavSettingsDialog(
                 }
 
                 Button(
-                    onClick = {
-                        WebDavSettings.save(context, url, username, password, remotePath)
-                        WebDavSettings.setAutoBackupEnabled(context, autoBackup)
-                        savedMsg = "已保存"
-                        onDismiss()
-                    },
+                    onClick = { persist(clear = false) },
+                    enabled = !saving,
                     modifier = Modifier.weight(1f),
                     shape = MaterialTheme.shapes.large,
                     colors = ButtonDefaults.buttonColors(
@@ -197,6 +226,7 @@ fun WebDavSettingsDialog(
                 if (WebDavSettings.isConfigured(context)) {
                     OutlinedButton(
                         onClick = { showClearConfirmDialog = true },
+                        enabled = !saving,
                         modifier = Modifier.weight(1f),
                         shape = MaterialTheme.shapes.large,
                         colors = ButtonDefaults.outlinedButtonColors(
@@ -208,6 +238,7 @@ fun WebDavSettingsDialog(
 
                     OutlinedButton(
                         onClick = onDismiss,
+                        enabled = !saving,
                         modifier = Modifier.weight(1f),
                         shape = MaterialTheme.shapes.large
                     ) {
@@ -216,6 +247,7 @@ fun WebDavSettingsDialog(
                 } else {
                     OutlinedButton(
                         onClick = onDismiss,
+                        enabled = !saving,
                         modifier = Modifier.fillMaxWidth(),
                         shape = MaterialTheme.shapes.large
                     ) {
@@ -233,15 +265,8 @@ fun WebDavSettingsDialog(
             message = "确定要清除 WebDAV 配置吗？这将清空已保存的服务器地址和凭据。",
             confirmText = "清除",
             onConfirm = {
-                WebDavSettings.clear(context)
-                url = ""
-                username = ""
-                password = ""
-                remotePath = WebDavSettings.getRemotePath(context)
-                autoBackup = false
-                testResult = null
-                savedMsg = "已清除配置"
                 showClearConfirmDialog = false
+                persist(clear = true)
             },
             onDismiss = { showClearConfirmDialog = false }
         )

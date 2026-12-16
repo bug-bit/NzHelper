@@ -1,6 +1,7 @@
 package me.neko.nzhelper.core.database
 
 import android.content.Context
+import androidx.room.withTransaction
 import com.google.gson.JsonParser
 import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.Dispatchers
@@ -60,12 +61,14 @@ object SessionRepository {
         sessions: List<Session>,
         triggerAutoBackup: Boolean
     ) = withContext(Dispatchers.IO) {
-        val dao = dao(context)
-        val incomingKeys = sessions.map { Mappers.sessionKey(it) }.toSet()
-        val existingKeys = dao.getAll().map { it.timestampIso }.toSet()
-        val toDelete = (existingKeys - incomingKeys)
-        if (toDelete.isNotEmpty()) dao.deleteByKeys(toDelete.toList())
-        dao.upsertAll(sessions.map { Mappers.sessionToEntity(it, gson) })
+        val db = AppDatabase.get(context)
+        db.withTransaction {
+            val dao = db.sessionDao()
+            val incomingKeys = sessions.mapTo(mutableSetOf(), Mappers::sessionKey)
+            val toDelete = dao.getAll().map { it.timestampIso }.filterNot { it in incomingKeys }
+            toDelete.chunked(900).forEach { dao.deleteByKeys(it) }
+            dao.upsertAll(sessions.map { Mappers.sessionToEntity(it, gson) })
+        }
         notifyDataChanged()
         if (triggerAutoBackup) {
             BackupRepository.autoBackupIfNeeded(context)

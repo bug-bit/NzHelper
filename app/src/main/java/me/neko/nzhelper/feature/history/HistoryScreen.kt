@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.FilterList
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -32,6 +33,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,6 +65,7 @@ import me.neko.nzhelper.feature.statistics.util.isWithinPeriod
 import me.neko.nzhelper.feature.statistics.util.periodStart
 import me.neko.nzhelper.navigation.floatingBarContentBottomInset
 import me.neko.nzhelper.ui.component.dialog.ConfirmDialog
+import me.neko.nzhelper.ui.component.photo.MediaViewerDialog
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
@@ -70,7 +73,8 @@ fun HistoryScreen(
     isActive: Boolean = false,
     periodFilter: PeriodSelection? = null,
     onClearPeriodFilter: () -> Unit = {},
-    onEditRecord: (Session) -> Unit = {}
+    onEditRecord: (Session) -> Unit = {},
+    onOpenMemoryLibrary: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -90,6 +94,9 @@ fun HistoryScreen(
 
     var selectedSession by remember { mutableStateOf<Session?>(null) }
     var isViewingDetails by remember { mutableStateOf(false) }
+
+    var previewSession by remember { mutableStateOf<Session?>(null) }
+    var previewIndex by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(isActive) {
         if (isActive) {
@@ -142,6 +149,13 @@ fun HistoryScreen(
             LargeFlexibleTopAppBar(
                 title = { Text("历史记录") },
                 actions = {
+                    IconButton(onClick = onOpenMemoryLibrary) {
+                        Icon(
+                            imageVector = Icons.Outlined.PhotoLibrary,
+                            contentDescription = "记忆库",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     IconButton(onClick = { showFilterSheet = true }) {
                         Icon(
                             imageVector = Icons.Outlined.FilterList,
@@ -234,6 +248,10 @@ fun HistoryScreen(
                                     onDelete = {
                                         sessionToDelete = session
                                         showDeleteConfirmDialog = true
+                                    },
+                                    onMediaClick = { index ->
+                                        previewSession = session
+                                        previewIndex = index
                                     }
                                 )
                             }
@@ -244,7 +262,7 @@ fun HistoryScreen(
         }
     }
 
-    if (isViewingDetails && selectedSession != null) {
+    if (isActive && isViewingDetails && selectedSession != null) {
         SessionDetailDialog(
             session = selectedSession!!,
             onDismiss = { isViewingDetails = false; selectedSession = null },
@@ -254,6 +272,15 @@ fun HistoryScreen(
                 selectedSession = null
                 if (target != null) onEditRecord(target)
             }
+        )
+    }
+
+    previewSession?.takeIf { isActive }?.let { session ->
+        MediaViewerDialog(
+            photos = session.photos,
+            videos = session.videos,
+            initialIndex = previewIndex,
+            onDismiss = { previewSession = null }
         )
     }
 

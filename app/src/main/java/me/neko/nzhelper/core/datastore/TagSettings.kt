@@ -871,6 +871,8 @@ object TagSettings {
             positions = original.positions.orEmpty(),
             toys = original.toys.orEmpty(),
             ejaculation = original.ejaculation.orEmpty(),
+            photos = original.photos.orEmpty(),
+            videos = original.videos.orEmpty(),
             location = original.location.orEmpty(),
             watchedMovie = original.watchedMovie,
             mood = original.mood.orEmpty(),

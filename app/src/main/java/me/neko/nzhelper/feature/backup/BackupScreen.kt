@@ -5,6 +5,8 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -30,11 +32,14 @@ import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.FileOpen
 import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.InsertDriveFile
 import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Recycling
 import androidx.compose.material.icons.outlined.Sell
 import androidx.compose.material.icons.outlined.Update
 import androidx.compose.material.icons.outlined.Upload
+import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -53,6 +58,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
+import androidx.compose.material3.Switch
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberSliderState
 import androidx.compose.material3.rememberTopAppBarState
@@ -60,7 +66,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -78,6 +83,12 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.work.NetworkType
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import me.neko.nzhelper.core.datastore.BackupSettings.VideoOption
+import me.neko.nzhelper.core.worker.WebDavBackupWorker
 import kotlinx.coroutines.launch
 import me.neko.nzhelper.core.database.AppDatabase
 import me.neko.nzhelper.core.database.BackupRepository
@@ -110,6 +121,8 @@ fun BackupScreen(
     var showBackupPasswordDialog by remember { mutableStateOf(false) }
 
     var pendingExportModules by remember { mutableStateOf<BackupModules?>(null) }
+    var pendingFolderExportModules by remember { mutableStateOf<BackupModules?>(null) }
+    var exporting by remember { mutableStateOf(false) }
     var exportCounts by remember { mutableStateOf<ModuleCounts?>(null) }
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/octet-stream")
@@ -134,6 +147,20 @@ fun BackupScreen(
     var showDocExportDialog by remember { mutableStateOf(false) }
     var pendingDocModules by remember { mutableStateOf<BackupModules?>(null) }
     var docExporting by remember { mutableStateOf(false) }
+
+    val folderExportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri: Uri? ->
+        val modules = pendingFolderExportModules
+        pendingFolderExportModules = null
+        if (uri == null || modules == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            exporting = true
+            val (_, msg) = BackupRepository.exportToFolder(context, uri, modules)
+            exporting = false
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        }
+    }
 
     fun writeDocument(uri: Uri?, format: DocumentExporter.Format) {
         val modules = pendingDocModules
@@ -169,8 +196,10 @@ fun BackupScreen(
     ) { uri: Uri? -> writeDocument(uri, DocumentExporter.Format.DOCX) }
 
     suspend fun loadLocalCounts(): ModuleCounts {
-        val sessions = SessionRepository.loadSessions(context).size
-        val recycle = RecycleRepository.loadRecycleBin(context).size
+        val sessionList = SessionRepository.loadSessions(context)
+        val recycleList = RecycleRepository.loadRecycleBin(context)
+        val sessions = sessionList.size
+        val recycle = recycleList.size
         val taxonomy = TagSettings.getCategories(context).size +
                 TagSettings.getGroups(context).size +
                 TagSettings.getTags(context).size
@@ -179,11 +208,16 @@ fun BackupScreen(
         } catch (_: Exception) {
             0
         }
-        return ModuleCounts(sessions, recycle, taxonomy, aiConfig)
+        val images = sessionList.sumOf { it.photos.size } +
+                recycleList.sumOf { it.session.photos.size }
+        val videos = sessionList.sumOf { it.videos.size } +
+                recycleList.sumOf { it.session.videos.size }
+        return ModuleCounts(sessions, recycle, taxonomy, aiConfig, images, videos)
     }
 
     var importing by remember { mutableStateOf(false) }
     var pendingImportPreview by remember { mutableStateOf<BackupRepository.BackupPreview?>(null) }
+    var pendingImportFolderUri by remember { mutableStateOf<Uri?>(null) }
     val importLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
@@ -195,6 +229,25 @@ fun BackupScreen(
                 if (preview == null) {
                     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                 } else {
+                    pendingImportFolderUri = null
+                    pendingImportPreview = preview
+                }
+            }
+        }
+    }
+
+    val folderImportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri: Uri? ->
+        uri?.let {
+            importing = true
+            scope.launch {
+                val (preview, msg) = BackupRepository.previewFromFolder(context, it)
+                importing = false
+                if (preview == null) {
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                } else {
+                    pendingImportFolderUri = it
                     pendingImportPreview = preview
                 }
             }
@@ -202,18 +255,40 @@ fun BackupScreen(
     }
 
     var showWebDavDialog by remember { mutableStateOf(false) }
-    var webDavConfigured by remember { mutableStateOf(WebDavSettings.isConfigured(context)) }
-    var webDavBackingUp by remember { mutableStateOf(false) }
+    val webDavConfig by WebDavSettings.configuration.collectAsStateWithLifecycle()
+    val webDavConfigured = webDavConfig.url.isNotBlank() && webDavConfig.username.isNotBlank()
+    val webDavEndpoint = remember(webDavConfig) { WebDavSettings.endpoint(webDavConfig) }
+    val mediaProgress by BackupRepository.mediaProgress.collectAsStateWithLifecycle()
     var webDavRestoring by remember { mutableStateOf(false) }
-    var webDavLastBackup by remember { mutableLongStateOf(WebDavSettings.getLastBackupTime(context)) }
+    val webDavLastBackup = webDavConfig.lastBackupTime
 
-    var pendingWebDavBackupModules by remember { mutableStateOf<BackupModules?>(null) }
-    var pendingWebDavRestorePreview by remember {
+    val workManager = remember(context) { WorkManager.getInstance(context) }
+    @Composable
+    fun backupState(name: String): WorkInfo? {
+        val work by remember(workManager, name) {
+            workManager.getWorkInfosForUniqueWorkFlow(name)
+        }.collectAsStateWithLifecycle(emptyList())
+        return WebDavBackupWorker.latest(
+            work.filter {
+                WebDavBackupWorker.matches(it, webDavEndpoint) ||
+                    (name == WebDavBackupWorker.RESTORE_WORK && !it.state.isFinished)
+            },
+            if (name == WebDavBackupWorker.RESTORE_WORK) 0 else webDavLastBackup
+        )
+    }
+    val manualWork = backupState(WebDavBackupWorker.MANUAL_WORK)
+    val automaticWork = backupState(WebDavBackupWorker.AUTO_WORK)
+    val restoreWork = backupState(WebDavBackupWorker.RESTORE_WORK)
+    val downloading = webDavRestoring || restoreWork?.state?.isFinished == false
+    val uploading = manualWork?.state == WorkInfo.State.RUNNING
+
+    var pendingWebDavBackupModules by remember(webDavEndpoint) { mutableStateOf<BackupModules?>(null) }
+    var pendingWebDavRestorePreview by remember(webDavEndpoint) {
         mutableStateOf<BackupRepository.BackupPreview?>(
             null
         )
     }
-    var webDavBackupFiles by remember {
+    var webDavBackupFiles by remember(webDavEndpoint) {
         mutableStateOf<List<BackupRepository.WebDavBackupFile>?>(null)
     }
 
@@ -234,8 +309,6 @@ fun BackupScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 hasCustomBackupPassword = BackupCipher.hasCustomPassword(context)
-                webDavConfigured = WebDavSettings.isConfigured(context)
-                webDavLastBackup = WebDavSettings.getLastBackupTime(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -289,14 +362,26 @@ fun BackupScreen(
                         SettingsItem(
                             icon = Icons.Outlined.Upload,
                             title = "导出数据",
-                            subtitle = "将所选内容加密导出为备份文件，恢复时需输入密码验证",
+                            subtitle = "将所选内容加密导出，包含照片或视频时请选空文件夹",
                             onClick = {
-                                scope.launch {
-                                    exportCounts = loadLocalCounts()
-                                    pendingExportModules = BackupModules.ALL
+                                if (!exporting) {
+                                    scope.launch {
+                                        exportCounts = loadLocalCounts()
+                                        pendingExportModules = BackupModules.ALL
+                                    }
                                 }
                             },
-                            trailingContent = { TrailingArrowIcon() }
+                            enabled = !exporting,
+                            trailingContent = {
+                                if (exporting) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                } else {
+                                    TrailingArrowIcon()
+                                }
+                            }
                         )
                     }
                     item {
@@ -326,16 +411,10 @@ fun BackupScreen(
                     item {
                         SettingsItem(
                             icon = Icons.Outlined.Download,
-                            title = "导入数据",
-                            subtitle = "从备份文件选择要恢复的内容",
+                            title = "导入文件夹备份",
+                            subtitle = "从备份文件夹恢复记录、照片及视频",
                             onClick = {
-                                importLauncher.launch(
-                                    arrayOf(
-                                        "application/octet-stream",
-                                        "application/json",
-                                        "text/plain"
-                                    )
-                                )
+                                folderImportLauncher.launch(null)
                             },
                             enabled = !importing,
                             trailingContent = {
@@ -348,6 +427,24 @@ fun BackupScreen(
                                     TrailingArrowIcon()
                                 }
                             }
+                        )
+                    }
+                    item {
+                        SettingsItem(
+                            icon = Icons.Outlined.InsertDriveFile,
+                            title = "导入单文件备份",
+                            subtitle = "恢复旧版单文件 .nz / JSON 备份（不含照片和视频）",
+                            onClick = {
+                                importLauncher.launch(
+                                    arrayOf(
+                                        "application/octet-stream",
+                                        "application/json",
+                                        "text/plain"
+                                    )
+                                )
+                            },
+                            enabled = !importing,
+                            trailingContent = { TrailingArrowIcon() }
                         )
                     }
                 }
@@ -367,19 +464,23 @@ fun BackupScreen(
                         SettingsItem(
                             icon = Icons.Outlined.CloudUpload,
                             title = "云端备份",
-                            subtitle = webDavBackupDateStr?.let { "上次备份：$it" }
+                            subtitle = mediaProgress?.takeIf { uploading }
+                                ?: workStatus(manualWork)
+                                ?: webDavBackupDateStr?.let { "上次备份成功：$it" }
                                 ?: "选择要备份的内容，加密导出并上传至 WebDAV 服务器，恢复时需凭密码解锁",
                             onClick = {
-                                if (webDavConfigured && !webDavBackingUp) {
+                                if (webDavConfigured && !uploading) {
                                     scope.launch {
                                         exportCounts = loadLocalCounts()
-                                        pendingWebDavBackupModules = BackupModules.ALL
+                                        pendingWebDavBackupModules = BackupModules.ALL.copy(
+                                            videos = BackupSettings.videoOption(context, VideoOption.AUTO)
+                                        )
                                     }
                                 }
                             },
-                            enabled = webDavConfigured && !webDavBackingUp,
+                            enabled = webDavConfigured && !uploading,
                             trailingContent = {
-                                if (webDavBackingUp) {
+                                if (uploading) {
                                     CircularProgressIndicator(
                                         modifier = Modifier.size(20.dp),
                                         strokeWidth = 2.dp
@@ -394,9 +495,16 @@ fun BackupScreen(
                         SettingsItem(
                             icon = Icons.Outlined.CloudDownload,
                             title = "云端恢复",
-                            subtitle = "从云端备份历史中选择一份恢复并合并到本地",
+                            subtitle = when (restoreWork?.state) {
+                                WorkInfo.State.BLOCKED, WorkInfo.State.ENQUEUED ->
+                                    if (restoreWork.runAttemptCount > 0) "恢复未完成，等待重试" else "等待网络连接"
+                                WorkInfo.State.RUNNING -> "正在后台下载并验证媒体"
+                                WorkInfo.State.FAILED -> "恢复失败，请检查媒体文件、备份密码、网络和可用空间"
+                                WorkInfo.State.SUCCEEDED -> "上次后台恢复已完成"
+                                else -> "从云端备份历史中选择一份恢复并合并到本地"
+                            },
                             onClick = {
-                                if (webDavConfigured && !webDavRestoring) {
+                                if (webDavConfigured && !downloading) {
                                     webDavRestoring = true
                                     scope.launch {
                                         val (files, listMsg) = BackupRepository.listWebDavBackups(context)
@@ -411,7 +519,9 @@ fun BackupScreen(
                                             } else {
                                                 // 列表拉取失败时回退为直接读取旧版固定文件名
                                                 val (preview, msg) =
-                                                    BackupRepository.previewFromWebDav(context)
+                                                    BackupRepository.previewFromWebDav(
+                                                        context, expectedEndpoint = webDavEndpoint
+                                                    )
                                                 webDavRestoring = false
                                                 if (preview == null) {
                                                     Toast.makeText(context, msg, Toast.LENGTH_SHORT)
@@ -427,9 +537,9 @@ fun BackupScreen(
                                     }
                                 }
                             },
-                            enabled = webDavConfigured && !webDavRestoring,
+                            enabled = webDavConfigured && !downloading,
                             trailingContent = {
-                                if (webDavRestoring) {
+                                if (downloading) {
                                     CircularProgressIndicator(
                                         modifier = Modifier.size(20.dp),
                                         strokeWidth = 2.dp
@@ -458,6 +568,31 @@ fun BackupScreen(
                     }
                 }
             }
+            item {
+                SettingsCard(title = "视频云备份") {
+                    item {
+                        VideoBackupSetting(
+                            VideoOption.AUTO, "自动备份时包含视频",
+                            if (webDavConfigured && webDavConfig.autoBackup)
+                                mediaProgress?.takeIf { automaticWork?.state == WorkInfo.State.RUNNING }
+                                    ?: workStatus(automaticWork)
+                                    ?: "保存记录时等待上传完成，手动备份可单独选择视频"
+                            else "需开启 WebDAV 自动备份，手动备份可单独选择视频"
+                        )
+                    }
+                    item { VideoBackupSetting(VideoOption.UNMETERED, "仅在非计费网络自动上传视频") }
+                    item { VideoBackupSetting(VideoOption.RETRY, "后台上传失败后自动重试", "最多重试 4 次") }
+                    item {
+                        VideoBackupSetting(
+                            VideoOption.DEDUPLICATE, "跳过已上传的视频",
+                            "关闭后每次重新上传所选视频。图片始终跳过本机已确认的文件"
+                        )
+                    }
+                }
+            }
+            if (webDavConfigured) {
+                item { CloudMediaSettings(webDavEndpoint) }
+            }
         }
     }
 
@@ -474,9 +609,17 @@ fun BackupScreen(
                     if (selected.noneSelected) {
                         Toast.makeText(context, "请至少选择一项", Toast.LENGTH_SHORT).show()
                     } else {
-                        pendingExportModules = selected
+                        pendingExportModules = null
                         exportCounts = null
-                        exportLauncher.launch("NzHelper_Backup_${System.currentTimeMillis()}.nz")
+                        if (selected.images || selected.videos) {
+                            pendingFolderExportModules = selected
+                            folderExportLauncher.launch(null)
+                        } else {
+                            pendingExportModules = selected
+                            exportLauncher.launch(
+                                "NzHelper_Backup_${System.currentTimeMillis()}.nz"
+                            )
+                        }
                     }
                 },
                 onDismiss = {
@@ -517,24 +660,39 @@ fun BackupScreen(
             title = "选择恢复内容",
             confirmText = "恢复",
             icon = Icons.Outlined.Download,
-            modules = BackupModules.ALL,
+            modules = BackupModules.ALL.copy(videos = pendingImportFolderUri != null && preview.videoCount > 0),
+            videoAvailable = pendingImportFolderUri != null,
             counts = ModuleCounts(
                 sessions = preview.sessionCount,
                 recycleBin = preview.recycleCount,
                 taxonomy = preview.taxonomyCount,
-                aiConfig = preview.aiConfigCount
+                aiConfig = preview.aiConfigCount,
+                images = preview.imageCount,
+                videos = preview.videoCount
             ),
             legacySessionsOnly = preview.legacySessionsOnly,
             onConfirm = { selected ->
                 pendingImportPreview = null
+                val folderUri = pendingImportFolderUri
+                pendingImportFolderUri = null
                 importing = true
                 scope.launch {
-                    val (_, msg) = BackupRepository.applyPreview(context, preview, selected)
+                    val (ok, baseMsg) = BackupRepository.applyPreview(context, preview, selected, folderUri)
+                    var msg = baseMsg
+                    if (ok && selected.images && folderUri != null) {
+                        val restored = BackupRepository.restorePhotosFromFolder(
+                            context, folderUri, preview, selected
+                        )
+                        if (restored > 0) msg += "，图片 +$restored"
+                    }
                     importing = false
                     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                 }
             },
-            onDismiss = { pendingImportPreview = null }
+            onDismiss = {
+                pendingImportPreview = null
+                pendingImportFolderUri = null
+            }
         )
     }
 
@@ -553,15 +711,8 @@ fun BackupScreen(
                     if (selected.noneSelected) {
                         Toast.makeText(context, "请至少选择一项", Toast.LENGTH_SHORT).show()
                     } else {
-                        webDavBackingUp = true
-                        scope.launch {
-                            val (_, msg) = BackupRepository.backupToWebDav(
-                                context, selected, BackupRepository.BackupType.MANUAL
-                            )
-                            webDavBackingUp = false
-                            webDavLastBackup = WebDavSettings.getLastBackupTime(context)
-                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                        }
+                        WebDavBackupWorker.enqueue(context, selected, expectedEndpoint = webDavEndpoint)
+                        Toast.makeText(context, "已加入后台备份队列", Toast.LENGTH_SHORT).show()
                     }
                 },
                 onDismiss = {
@@ -577,19 +728,32 @@ fun BackupScreen(
             title = "选择恢复内容",
             confirmText = "恢复",
             icon = Icons.Outlined.CloudDownload,
-            modules = BackupModules.ALL,
+            modules = BackupModules.ALL.copy(videos = preview.videoCount > 0),
+            videoAvailable = preview.sourceFile != null && preview.sourceDigest != null,
             counts = ModuleCounts(
                 sessions = preview.sessionCount,
                 recycleBin = preview.recycleCount,
                 taxonomy = preview.taxonomyCount,
-                aiConfig = preview.aiConfigCount
+                aiConfig = preview.aiConfigCount,
+                images = preview.imageCount,
+                videos = preview.videoCount
             ),
             legacySessionsOnly = preview.legacySessionsOnly,
             onConfirm = { selected ->
                 pendingWebDavRestorePreview = null
+                if (selected.videos || (selected.images && preview.imageCount > 0 &&
+                    preview.sourceFile != null && preview.sourceDigest != null)
+                ) {
+                    WebDavBackupWorker.enqueue(context, selected, preview)
+                    Toast.makeText(context, "已加入后台恢复队列", Toast.LENGTH_SHORT).show()
+                    return@BackupModuleDialog
+                }
                 webDavRestoring = true
                 scope.launch {
-                    val (_, msg) = BackupRepository.applyPreview(context, preview, selected)
+                    val (_, msg) = BackupRepository.applyPreview(
+                        context, preview, selected, fromWebDav = true,
+                        expectedEndpoint = preview.sourceEndpoint ?: webDavEndpoint
+                    )
                     webDavRestoring = false
                     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                 }
@@ -606,7 +770,7 @@ fun BackupScreen(
                 webDavRestoring = true
                 scope.launch {
                     val (preview, msg) =
-                        BackupRepository.previewFromWebDav(context, selected.fileName)
+                        BackupRepository.previewFromWebDav(context, selected.fileName, expectedEndpoint = webDavEndpoint)
                     webDavRestoring = false
                     if (preview == null) {
                         Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
@@ -648,8 +812,6 @@ fun BackupScreen(
     if (showWebDavDialog) {
         WebDavSettingsDialog(onDismiss = {
             showWebDavDialog = false
-            webDavConfigured = WebDavSettings.isConfigured(context)
-            webDavLastBackup = WebDavSettings.getLastBackupTime(context)
         })
     }
 
@@ -671,11 +833,45 @@ fun BackupScreen(
     }
 }
 
+internal fun workStatus(work: WorkInfo?): String? = when (work?.state) {
+    WorkInfo.State.ENQUEUED, WorkInfo.State.BLOCKED -> when {
+        work.runAttemptCount > 0 -> "上传失败，等待自动重试（第 ${work.runAttemptCount} 次）"
+        work.constraints.requiredNetworkType == NetworkType.UNMETERED -> "等待非计费网络后自动备份"
+        else -> "备份已排队"
+    }
+    WorkInfo.State.RUNNING -> "正在后台备份"
+    WorkInfo.State.FAILED -> work.outputData.getString(WebDavBackupWorker.MESSAGE) ?: "备份失败，请检查 WebDAV 配置"
+    else -> null
+}
+
+@Composable
+private fun VideoBackupSetting(option: VideoOption, title: String, subtitle: String? = null) {
+    val context = LocalContext.current
+    var checked by remember(option) { mutableStateOf(BackupSettings.videoOption(context, option)) }
+    SettingsItem(
+        icon = Icons.Outlined.Videocam,
+        title = title,
+        subtitle = subtitle,
+        onClick = {
+            checked = !checked
+            BackupSettings.setVideoOption(context, option, checked)
+            if ((option == VideoOption.AUTO || option == VideoOption.UNMETERED) &&
+                WebDavSettings.isAutoBackupEnabled(context) && WebDavSettings.isConfigured(context)
+            ) {
+                WebDavBackupWorker.enqueue(context)
+            }
+        },
+        trailingContent = { Switch(checked = checked, onCheckedChange = null) }
+    )
+}
+
 private data class ModuleCounts(
     val sessions: Int,
     val recycleBin: Int,
     val taxonomy: Int,
-    val aiConfig: Int = 0
+    val aiConfig: Int = 0,
+    val images: Int = 0,
+    val videos: Int = 0
 )
 
 @Composable
@@ -686,6 +882,7 @@ private fun BackupModuleDialog(
     modules: BackupModules,
     counts: ModuleCounts,
     legacySessionsOnly: Boolean = false,
+    videoAvailable: Boolean = true,
     onConfirm: (BackupModules) -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -693,6 +890,10 @@ private fun BackupModuleDialog(
     var recycleBin by remember { mutableStateOf(modules.recycleBin && !legacySessionsOnly) }
     var taxonomy by remember { mutableStateOf(modules.taxonomy && !legacySessionsOnly) }
     var aiConfig by remember { mutableStateOf(modules.aiConfig && !legacySessionsOnly) }
+    var images by remember { mutableStateOf(modules.images && !legacySessionsOnly) }
+    var videos by remember { mutableStateOf(modules.videos && counts.videos > 0) }
+    val hasRecords = sessions || recycleBin
+    val canSelectVideos = videoAvailable && hasRecords && !legacySessionsOnly && counts.videos > 0
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -702,7 +903,10 @@ private fun BackupModuleDialog(
         },
         title = { Text(title) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
                 if (legacySessionsOnly) {
                     Text(
                         "此备份为旧格式，仅包含记录，只能恢复记录。",
@@ -741,12 +945,30 @@ private fun BackupModuleDialog(
                     enabled = !legacySessionsOnly,
                     onCheckedChange = { aiConfig = it }
                 )
+                ModuleRow(
+                    icon = Icons.Outlined.PhotoLibrary,
+                    label = "照片",
+                    count = counts.images,
+                    checked = images && hasRecords,
+                    enabled = !legacySessionsOnly && hasRecords,
+                    onCheckedChange = { images = it }
+                )
+                ModuleRow(
+                    icon = Icons.Outlined.Videocam,
+                    label = "视频",
+                    count = counts.videos,
+                    checked = videos && canSelectVideos,
+                    enabled = canSelectVideos,
+                    onCheckedChange = { videos = it }
+                )
             }
         },
         confirmButton = {
             Button(
                 onClick = {
-                    onConfirm(BackupModules(sessions, recycleBin, taxonomy, aiConfig))
+                    onConfirm(BackupModules(
+                        sessions, recycleBin, taxonomy, aiConfig, images && hasRecords, videos && canSelectVideos
+                    ))
                 },
                 modifier = Modifier.fillMaxWidth(),
                 shape = MaterialTheme.shapes.large,
